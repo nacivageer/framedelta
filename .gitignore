@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 产物目录
+runs/
+out/
+tmp/
+
+# 测试媒体不进 Git
+*.gif
+*.mp4
+*.webm
+
+# 编辑器
+.vscode/
+.idea/
