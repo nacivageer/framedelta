@@ -33,7 +33,7 @@
 
 ## 结果
 
-
+第二轮起产物自带 `Δarea`（每张代表帧相对上一帧的变化像素占比，`annotated.png` 头行、`sheet.png` 每格、`digest.key_frames[].delta` 三处一致），读图方不必自己比像素。
 
 ## 重跑
 
