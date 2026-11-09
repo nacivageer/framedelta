@@ -559,3 +559,10 @@ D 收口留下的两处读数是「r4 次数多报、a1 溶解漏报」。实验
 
 **改到的文件**：`gif_digest.py`（`KEY_NOTE` + `gap_prev_s`，约 10 行）、`plugin/py/gif_digest.py`（同步，242d27a4f26ee184）、`tools/frame_check.py`（新，只读诊断）、`README.md`、本节（新）。验收：calib 1.000、gifcheck 硬伤 0、五单测全过、`regress --quick` 2/2、`sync_plugin --check` 一致。
 
+## 插件目录搬迁（2026-11-10）
+
+`plugin/` → `plugins/dsh-framedelta/`。原因只有一个：**DSH 插件市场（awesome-dsh-plugin）的 CI 从仓库根或 `packages/` · `plugins/` · `apps/` 子包读 `dsh.bundle`**，`plugin/` 这个单数目录它不认；不搬，条目过不了 gate。
+
+插件目录迁移时同步更新了 tools/sync_plugin.py 和安装说明。早期记录中的 plugin/ 为迁移前路径。
+
+
