@@ -25,6 +25,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Public docs guard
+        run: node tools/check-public-docs.mjs
+
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
