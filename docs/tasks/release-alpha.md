@@ -79,7 +79,7 @@ python tools/sync_plugin.py && python tools/sync_plugin.py --check
 
 ### 改什么
 
-1. **`LICENSE`**：MIT，年份 2026，版权人署名**开工前问格**（默认用他的 GitHub ID；不要擅自写真名）。
+1. **`LICENSE`**：MIT，年份 2026，版权人署名**开工前问用户**（默认用其 GitHub ID；不要擅自写真名）。
 2. **`requirements.txt`**：`numpy>=1.24`、`Pillow>=10.1`（10.1 起 `load_default(size)` 可用，C 会用到）。
 3. **`README.md` 首屏**（中文为主 + 5 行英文摘要）：
    - 一句话定位：短片段**变化测量**，不是切点检测。
