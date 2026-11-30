@@ -46,7 +46,7 @@ tarball: https://github.com/nacivageer/framedelta/releases/download/v0.1.0-alpha
 ## 日志
 
 - 2026-11-10 01:00 评估收录规则：三个硬门槛（1 天龄、`dsh.bundle` 目录名、topic），选目录搬迁方案 A 并完成；tarball 上传到 alpha.2 Release；条目草稿写入本卡。
-- 2026-11-10 01:50 归档口径更正：提醒曾改投新会话，按格的意见改回本会话——PR 与结论留在同一条线，本会话归档为阶段存档，PR 后补归档。
-- 2026-11-10 01:58 格澄清「真正归档」= GUI 的「归档会话」（会话停用、可恢复），不是记忆层索引。定顺序：提醒先投递 → 提 PR → 补记忆层归档 → 再点 GUI 归档；不提前点，避免提醒被静默吞掉。
+- 2026-11-10 01:50 归档口径更正：提醒曾改投新会话，按反馈改回本会话——PR 与结论留在同一条线，本会话归档为阶段存档，PR 后补归档。
+- 2026-11-10 01:58 澄清「真正归档」= GUI 的「归档会话」（会话停用、可恢复），不是记忆层索引。定顺序：提醒先投递 → 提 PR → 补记忆层归档 → 再点 GUI 归档；不提前点，避免提醒被静默吞掉。
 - 2026-11-10 21:40 提 PR #13999：fork 先 merge-upstream 同步到上游 main（09cd105），分支 add-framedelta，新增 data/plugins/nacivageer__framedelta--plugins-dsh-framedelta.yml；上游查重无 framedelta 条目、名下无既有 PR。gate 正在跑。
 - 2026-11-10 22:00 gate 通过：check completed success，路径/格式/lint/README 重生成/能力测试/条目测试/站点构建全过；PR 无 held 标签、无评论。等维护者合并后再回读市场卡片与安装命令。\n- 2026-11-11 22:02 复核：PR **已合并**（2026-11-10T14:28:21Z，fkysly，merge commit c5c40909fa），main 上条目文件在；维护者在合并时按复验结果给描述补了前置——「需 Python 3.10+ 与 numpy/Pillow，mp4 另需 ffmpeg/ffprobe」，并说明改措辞直接开新 PR。市场索引 dsh-plugin-catalog（5324 条）里暂时还没有 framedelta，属索引发布滞后，不算失败。\n
