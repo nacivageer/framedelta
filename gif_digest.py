@@ -48,6 +48,10 @@ VIDEO_EXTS = {".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"}
 # 环境变量按字节数读；0 或负数 = 关闭上限（只给排查用，别写进文档示例）。
 MAX_BYTES_ENV = "DSH_FRAMEDELTA_MAX_BYTES"
 DEFAULT_MAX_DECODE_BYTES = int(2.5 * 1024 ** 3)   # 2.5 GiB
+# 子进程超时：ffprobe 只读元数据，60s 足够；ffmpeg 要全量解码，30s 素材留 10 分钟。
+# 2026-12-09 交叉审计：损坏文件 / 网络盘上 ffmpeg 会一直挂着，CLI 没有外层 kill。
+FFPROBE_TIMEOUT_S = 60.0
+FFMPEG_TIMEOUT_S = 600.0
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
 # 阈值集中在一处，写进 digest.json，产物才可复现
@@ -176,10 +180,14 @@ def _ffprobe_stream(path: Path) -> dict:
     """v:0 的 stream 字典（含 side_data_list / tags / 帧率）。失败给中文 SystemExit。"""
     if shutil.which("ffprobe") is None:
         raise SystemExit("找不到 ffprobe，无法读视频元数据（GIF / 帧目录不受影响）")
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams",
-         "-of", "json", str(path)],
-        capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=FFPROBE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        raise SystemExit("ffprobe 超过 %.0f 秒没有返回：%s" % (FFPROBE_TIMEOUT_S, path))
     if out.returncode != 0:
         raise SystemExit("ffprobe 读不了这个文件：%s\n%s"
                          % (path, (out.stderr or "").strip()[-400:]))
@@ -344,10 +352,16 @@ def load_video(path: Path, info: dict | None = None):
         raise SystemExit("找不到 ffmpeg / ffprobe，无法读 mp4（GIF / 帧目录不受影响）")
     info = info or probe_video(path)
     w, h = int(info["width"]), int(info["height"])
-    dec = subprocess.run(
-        ["ffmpeg", "-v", "error", "-noautorotate", "-i", str(path), "-f", "rawvideo",
-         "-pix_fmt", "rgb24", "-"],
-        capture_output=True)
+    try:
+        dec = subprocess.run(
+            ["ffmpeg", "-v", "error", "-noautorotate", "-i", str(path), "-f", "rawvideo",
+             "-pix_fmt", "rgb24", "-"],
+            capture_output=True, timeout=FFMPEG_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(
+            "ffmpeg 解码超过 %.0f 秒没有完成：%s\n"
+            "先用 ffmpeg 缩短/转码素材，或把 --max-frames 留给下次（当前版本仍全量解码）。"
+            % (FFMPEG_TIMEOUT_S, path))
     if dec.returncode != 0:
         raise SystemExit("ffmpeg 解码失败：%s\n%s"
                          % (path, dec.stderr.decode("utf-8", "replace").strip()[-400:]))
@@ -411,10 +425,19 @@ def grid_ncc(a: np.ndarray, b: np.ndarray) -> float:
     """64×36 灰度网格的零均值归一化相关；切点会让整幅结构换掉，值会掉下去。"""
     a = a.astype(np.float32).ravel()
     b = b.astype(np.float32).ravel()
-    a = a - a.mean()
-    b = b - b.mean()
+    am, bm = float(a.mean()), float(b.mean())
+    a = a - am
+    b = b - bm
     den = math.sqrt(float((a * a).sum() * (b * b).sum()))
-    return float((a * b).sum() / den) if den > 1e-9 else 1.0
+    if den > 1e-9:
+        return float((a * b).sum() / den)
+    # 常数画面在零均值后没有结构，NCC 无定义（2026-12-09 交叉审计）。
+    # 以前这里硬返回 1.0，于是「整幅切到纯黑/纯白/纯色卡」被当成同一张画面：
+    # jump 的 ncc < 0.55 过不了，代表帧去重也会把纯色帧删掉。只有两侧都是
+    # 纯色、且均值相同，才算同一张；一侧有结构、或两张不同颜色的纯色，都算不同画面。
+    if float((a * a).sum()) <= 1e-9 and float((b * b).sum()) <= 1e-9:
+        return 1.0 if abs(am - bm) <= 1e-6 else 0.0
+    return 0.0
 
 
 # --------------------------------------------------------------------------
@@ -831,7 +854,12 @@ def fade_events(pairs, frames, idx, times, total_ms, th=None, skip_spans=()):
 
     def lum(f):
         if f not in luma_cache:
-            luma_cache[f] = float(frames[idx[f]].mean())
+            # 真实亮度（Rec.601 luma），不是 RGB 三通道均值：饱和蓝 (0,0,255)
+            # 的均值是 85、luma 只有 29，用均值会把彩色暗场判成「不够黑」。
+            rgb = frames[idx[f]].astype(np.float32)
+            luma_cache[f] = float(rgb[..., 0].mean() * 0.299
+                                  + rgb[..., 1].mean() * 0.587
+                                  + rgb[..., 2].mean() * 0.114)
         return luma_cache[f]
 
     events = []
@@ -907,17 +935,7 @@ def fade_events(pairs, frames, idx, times, total_ms, th=None, skip_spans=()):
         })
 
     # 合并：相隔 fade_merge_ms 内的算一次；塌陷优先（它比渐变更能说明「变成了什么」）
-    events.sort(key=lambda d: d["mid_ms"])
-    merged = []
-    for ev in events:
-        if merged and not (ev["mid_ms"] - merged[-1]["mid_ms"] > th["fade_merge_ms"]
-                           or ev["mid_ms"] < merged[-1]["start_ms"]):
-            prev = merged[-1]
-            if ev["mode"] == "blank" and prev["mode"] != "blank":
-                ev = {**ev, "start_ms": min(ev["start_ms"], prev["start_ms"])}
-                merged[-1] = ev
-            continue
-        merged.append(ev)
+    merged = _merge_fades(events, th)
 
     # 与 drift / swap 重叠的不再报：同一段变化，drift 已经说过一次
     out = []
@@ -927,6 +945,49 @@ def fade_events(pairs, frames, idx, times, total_ms, th=None, skip_spans=()):
             continue
         out.append(ev)
     return out
+
+
+def _span_union(prev: dict, ev: dict) -> dict:
+    """把两个 fade 事件并成一段：区间/时长/中点重新算，不能只改 start_ms。
+
+    2026-12-09 交叉审计：旧实现只把 blank 的 start_ms 拉到 gradual 的起点，
+    start_frame / duration_ms / changed_frac 还是 blank 自己的值，产物会出现
+    「帧号与时间区间对不上、duration != end - start」。
+    """
+    start_frame = min(prev["start_frame"], ev["start_frame"])
+    end_frame = max(prev["end_frame"], ev["end_frame"])
+    start_ms = min(prev["start_ms"], ev["start_ms"])
+    end_ms = max(prev["end_ms"], ev["end_ms"])
+    return {
+        **ev,
+        "start_frame": start_frame, "end_frame": end_frame,
+        "start_ms": start_ms, "end_ms": end_ms,
+        "duration_ms": round(end_ms - start_ms, 1),
+        "mid_ms": round((start_ms + end_ms) / 2.0, 1),
+        "changed_frac": round(max(prev.get("changed_frac", 0.0),
+                                   ev.get("changed_frac", 0.0)), 3),
+        "pairs": max(prev.get("pairs", 0), ev.get("pairs", 0)),
+        "luma_a": prev.get("luma_a", ev.get("luma_a")),
+        "luma_b": ev.get("luma_b", prev.get("luma_b")),
+        "max_pair_frac": round(max(prev.get("max_pair_frac", 0.0),
+                                   ev.get("max_pair_frac", 0.0)), 3),
+        "jump_inside": prev.get("jump_inside", 0) + ev.get("jump_inside", 0),
+    }
+
+
+def _merge_fades(events, th):
+    """按 mid_ms 合并相近事件；blank 优先，但合并后的区间字段必须自洽。"""
+    events = sorted(events, key=lambda d: d["mid_ms"])
+    merged = []
+    for ev in events:
+        if merged and not (ev["mid_ms"] - merged[-1]["mid_ms"] > th["fade_merge_ms"]
+                           or ev["mid_ms"] < merged[-1]["start_ms"]):
+            prev = merged[-1]
+            if ev["mode"] == "blank" and prev["mode"] != "blank":
+                merged[-1] = _span_union(prev, ev)
+            continue
+        merged.append(ev)
+    return merged
 
 
 def classify_pairs(pairs, th=None):
@@ -1909,6 +1970,9 @@ def main(argv=None):
     ap.add_argument("--cell-w", type=int, default=180, help="总览单格宽度")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
+
+    if a.fps is not None and a.fps <= 0:
+        ap.error("--fps 必须是正数（收到 %r）" % a.fps)
 
     src = Path(a.input)
     if not src.exists():
