@@ -421,23 +421,56 @@ def hsv_score(a: np.ndarray, b: np.ndarray) -> float:
     return float(d.mean())
 
 
+def _is_flat(grid: np.ndarray) -> bool:
+    """网格是否「每个位置都是同一个值」。
+
+    2D（灰度）看整体 ptp；3D（RGB 网格）逐通道看各通道的 ptp——纯红 (255,0,0)
+    三通道值不同，但每个位置都是同一个红，仍应算纯色。
+    用 ptp 而不是「零均值后的平方和」：通道均值不是 float32 可精确表示时
+    （如 (213,57,14) → 94.666664），a - a.mean() 会留下 ~1e-7 的常量残差，
+    旧判据的 1e-9 门槛被绕过，两个不同纯色反而走普通 NCC。
+    """
+    arr = np.asarray(grid)
+    if arr.ndim >= 3:
+        return float(np.max(np.ptp(arr, axis=tuple(range(arr.ndim - 1))))) <= 1e-6
+    return float(np.ptp(arr)) <= 1e-6
+
+
 def grid_ncc(a: np.ndarray, b: np.ndarray) -> float:
-    """64×36 灰度网格的零均值归一化相关；切点会让整幅结构换掉，值会掉下去。"""
+    """64×36 网格的零均值归一化相关；切点会让整幅结构换掉，值会掉下去。"""
     a = a.astype(np.float32).ravel()
     b = b.astype(np.float32).ravel()
+    a_flat, b_flat = _is_flat(a), _is_flat(b)
+    if a_flat or b_flat:
+        # 常数画面在零均值后没有结构，NCC 无定义（2026-12-09 交叉审计）。
+        # 两侧都是常数：同值才算同一张；一侧有结构：算不同画面。
+        if a_flat and b_flat:
+            return 1.0 if abs(float(a[0]) - float(b[0])) <= 1e-6 else 0.0
+        return 0.0
     am, bm = float(a.mean()), float(b.mean())
     a = a - am
     b = b - bm
     den = math.sqrt(float((a * a).sum() * (b * b).sum()))
     if den > 1e-9:
         return float((a * b).sum() / den)
-    # 常数画面在零均值后没有结构，NCC 无定义（2026-12-09 交叉审计）。
-    # 以前这里硬返回 1.0，于是「整幅切到纯黑/纯白/纯色卡」被当成同一张画面：
-    # jump 的 ncc < 0.55 过不了，代表帧去重也会把纯色帧删掉。只有两侧都是
-    # 纯色、且均值相同，才算同一张；一侧有结构、或两张不同颜色的纯色，都算不同画面。
-    if float((a * a).sum()) <= 1e-9 and float((b * b).sum()) <= 1e-9:
-        return 1.0 if abs(am - bm) <= 1e-6 else 0.0
     return 0.0
+
+
+def pair_ncc(a_rgb: np.ndarray, b_rgb: np.ndarray) -> tuple[float, bool]:
+    """两帧 RGB 网格（64×36×3）的 NCC，纯色按**颜色**判同异。
+
+    不能先降到通道均值再算：纯红 (255,0,0)、纯绿 (0,255,0)、纯蓝 (0,0,255)
+    的均值都是 85，会被当成完全相同。结构化画面仍走灰度 NCC，阈值沿用标定值。
+    返回 (ncc, flat_diff)；flat_diff=True 表示「两张不同的纯色」，jump 是否成立
+    还要看上下文（见 classify_pairs 的连续纯色过渡规则）。
+    """
+    a_flat, b_flat = _is_flat(a_rgb), _is_flat(b_rgb)
+    if a_flat and b_flat:
+        same = float(np.max(np.abs(a_rgb - b_rgb))) <= 1e-6
+        return (1.0 if same else 0.0), (not same)
+    if a_flat or b_flat:
+        return 0.0, False
+    return grid_ncc(a_rgb.mean(axis=2), b_rgb.mean(axis=2)), False
 
 
 # --------------------------------------------------------------------------
@@ -667,8 +700,9 @@ def analyse(frames, durs, idx, work_side=ANALYSIS_SIDE, classify=True):
     for k in range(1, len(sel)):
         a, b = sel[k - 1], sel[k]
         ga, gb = grays[k - 1], grays[k]
-        sc_hsv = hsv_score(rgb_to_hsv(grid_rgb(a)), rgb_to_hsv(grid_rgb(b)))
-        ncc = grid_ncc(grid_rgb(a).mean(axis=2), grid_rgb(b).mean(axis=2))
+        ga_rgb, gb_rgb = grid_rgb(a), grid_rgb(b)
+        sc_hsv = hsv_score(rgb_to_hsv(ga_rgb), rgb_to_hsv(gb_rgb))
+        ncc, flat_diff = pair_ncc(ga_rgb, gb_rgb)
         diff = np.abs(origs[k] - origs[k - 1])
         energy = float(diff.mean())
         changed = float((diff > 12).mean())
@@ -683,7 +717,7 @@ def analyse(frames, durs, idx, work_side=ANALYSIS_SIDE, classify=True):
                 mot["resid"] /= sc
         pairs.append({
             "frame": k, "t_ms": float(times[k]), "t_start_ms": float(times[k - 1]),
-            "hsv": sc_hsv, "ncc": ncc,
+            "hsv": sc_hsv, "ncc": ncc, "flat_diff": flat_diff,
             "energy": energy, "changed_frac": changed,
             # 强差面积：|差|>40 的像素占比。整块内容被换掉时它高；整体平移/调色时它低得多
             "hard_frac": float((diff > 40).mean()),
@@ -976,7 +1010,11 @@ def _span_union(prev: dict, ev: dict) -> dict:
 
 
 def _merge_fades(events, th):
-    """按 mid_ms 合并相近事件；blank 优先，但合并后的区间字段必须自洽。"""
+    """按 mid_ms 合并相近事件；blank 优先，但合并后的区间字段必须自洽。
+
+    两个方向都要并：blank 在前、gradual 在后时也走 _span_union，否则 gradual 的
+    区间会被静默丢掉（2026-12-10 交叉审计 #6）。同 mode 的相近事件保留先到的那条。
+    """
     events = sorted(events, key=lambda d: d["mid_ms"])
     merged = []
     for ev in events:
@@ -985,6 +1023,9 @@ def _merge_fades(events, th):
             prev = merged[-1]
             if ev["mode"] == "blank" and prev["mode"] != "blank":
                 merged[-1] = _span_union(prev, ev)
+            elif prev["mode"] == "blank" and ev["mode"] != "blank":
+                # mode 取 blank：白场/黑场比渐变更能说明「变成了什么」
+                merged[-1] = {**_span_union(prev, ev), "mode": "blank"}
             continue
         merged.append(ev)
     return merged
@@ -1001,6 +1042,22 @@ def classify_pairs(pairs, th=None):
         elif p["energy"] < th["still_energy"] and p["changed_frac"] < th["still_changed_frac"]:
             kind = "still"
         p["kind"] = kind
+    # 连续 ≥2 对「两张不同纯色」是整幅逐帧变色（纯色画面的快速淡入/淡出），不是切镜头：
+    # 单对纯色跳变交给下面的尖峰门（两侧各自稳定时它才是切点），成一串则降为过渡，
+    # 让 fade_events 有机会把它报成一次 fade。2026-12-10 交叉审计 #8 的回归就是这串 jump。
+    flat = [bool(p.get("flat_diff")) for p in pairs]
+    i = 0
+    while i < len(flat):
+        if not flat[i]:
+            i += 1
+            continue
+        j = i
+        while j < len(flat) and flat[j]:
+            j += 1
+        if j - i >= 2:
+            for p in pairs[i:j]:
+                p["kind"] = "subtle" if p["energy"] < th["subtle_energy"] else "motion"
+        i = j
     # 突变要相对邻近帧是「尖峰」：连续快动作（游戏画面、快速运镜）不该串成一堆切镜头
     hs = np.array([p["hsv"] for p in pairs])
     for i, p in enumerate(pairs):
@@ -1948,8 +2005,12 @@ def build(input_path: Path, out_dir: Path, fps=None, max_frames=None, key_n=None
         "artifacts": ["meta.json", "sheet.png", "flow.csv", "kymograph.png",
                       "annotated.png", "digest.json"],
     }
-    (out_dir / "digest.json").write_text(json.dumps(digest, ensure_ascii=False, indent=2),
-                                         encoding="utf-8")
+    # digest.json 原子落盘：先写同目录临时文件再 os.replace。并发的第二个进程 / 崩溃
+    # 不会让读者看到半截 JSON；显式 out 的戳仍由 run.js 在读完 digest 后落（见 #2/#3）。
+    payload = json.dumps(digest, ensure_ascii=False, indent=2)
+    tmp = out_dir / (".digest.json.%d.tmp" % os.getpid())
+    tmp.write_text(payload, encoding="utf-8")
+    os.replace(tmp, out_dir / "digest.json")
     return meta, digest
 
 
@@ -1971,8 +2032,12 @@ def main(argv=None):
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
 
-    if a.fps is not None and a.fps <= 0:
-        ap.error("--fps 必须是正数（收到 %r）" % a.fps)
+    if a.fps is not None and not (math.isfinite(a.fps) and 0 < a.fps <= 1000):
+        ap.error("--fps 必须是 0–1000 的有限正数（收到 %r）" % a.fps)
+    if a.max_frames is not None and a.max_frames <= 0:
+        ap.error("--max-frames 必须是正整数（收到 %r）" % a.max_frames)
+    if a.key is not None and a.key <= 0:
+        ap.error("--key 必须是正整数（收到 %r）" % a.key)
 
     src = Path(a.input)
     if not src.exists():

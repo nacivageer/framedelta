@@ -10,7 +10,8 @@
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync,
+  statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,9 +27,24 @@ const SHEET = 'sheet.png';
 const ANNOTATED = 'annotated.png';
 /**
  * 显式 `out` 的参数戳。digest.json 的 mtime 只说明「比输入新」，
- * 不说明「是这组参数算的」；没有它，改 key/fps/maxFrames 后会静默复用旧产物。
+ * 不说明「是这组参数、这个输入算的」；没有它，改 key/fps/maxFrames 或换输入后
+ * 会静默复用旧产物。schema 2 还绑了 digest 内容哈希与输入指纹。
  */
 const RUN_STAMP = '.framedelta-run.json';
+const RUN_STAMP_SCHEMA = 2;
+/**
+ * 显式 `out` 的跨进程锁。宿主层的 `isConcurrencySafe()=false` 只约束调度器，
+ * 管不到第二个 DSH 实例、CLI、手跑脚本；同一个 out 的「查→跑→读→落戳」必须串行。
+ * 锁目录用 mkdir 原子创建；EEXIST 表示别的进程正在「跑 Python → 读 digest → 落戳」。
+ * 持锁期间每 30s 摸一次锁目录的 mtime（心跳）；超过 LOCK_STALE_MS 没动静就按
+ * 崩溃清理。正常等待超过 LOCK_TIMEOUT_MS 则报错，而不是无限挂住（一次 Python
+ * 最长 870s，16 分钟的等待上限够一个正常的持锁者收尾）。
+ */
+const RUN_LOCK = '.framedelta-lock';
+const LOCK_POLL_MS = 100;
+const LOCK_TIMEOUT_MS = 16 * 60 * 1000;
+const LOCK_STALE_MS = 5 * 60 * 1000;
+const LOCK_HEARTBEAT_MS = 30 * 1000;
 
 /** execFile 的上限：工具本身给宿主 900s，这里留 30s 收尾。 */
 const PY_TIMEOUT_MS = 870_000;
@@ -135,33 +151,115 @@ function scriptFingerprint(script) {
   }
 }
 
-/**
- * 显式 `out` 的复用判据：参数与脚本版本必须对得上。
- * 没有戳（旧产物）时返回 false，强制重跑一次并补戳；写不了戳也按 false 处理。
- */
-export function runStampMatches(outDir, { key, fps, maxFrames, script = SCRIPT_PATH }) {
+/** digest.json 的内容指纹：戳必须描述它落戳时读到的那一份，而不是同名路径。 */
+function digestFingerprint(raw) {
+  return createHash('sha1').update(raw).digest('hex').slice(0, 16);
+}
+
+/** 路径比较：Windows 不区分大小写，Linux 区分。 */
+function samePath(a, b) {
+  if (typeof a !== 'string') return false;
   try {
-    const stamp = JSON.parse(readFileSync(join(outDir, RUN_STAMP), 'utf8'));
-    return stamp.schema === 1
-      && stamp.key === (key ?? null)
-      && stamp.fps === (fps ?? null)
-      && stamp.maxFrames === (maxFrames ?? null)
-      && stamp.script === scriptFingerprint(script);
+    const norm = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+    return norm(a) === norm(b);
   } catch {
     return false;
   }
 }
 
-export function writeRunStamp(outDir, { key, fps, maxFrames, script = SCRIPT_PATH }) {
+/**
+ * 同一个 `out` 的跨进程串行锁。
+ *
+ * 锁目录用 mkdir 原子创建；EEXIST 表示别的进程正在「跑 Python → 读 digest → 落戳」。
+ * 持锁期间每 LOCK_HEARTBEAT_MS 摸一次锁目录的 mtime；超过 LOCK_STALE_MS 没动静
+ * 才按崩溃清理（正常跑 Python 可能 10 分钟以上，不能只看目录年龄）。
+ */
+async function withOutLock(outDir, fn) {
+  mkdirSync(outDir, { recursive: true });
+  const lockDir = join(outDir, RUN_LOCK);
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  for (;;) {
+    try {
+      mkdirSync(lockDir);
+      break;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      let stale = false;
+      try {
+        stale = Date.now() - statSync(lockDir).mtimeMs > LOCK_STALE_MS;
+      } catch {
+        continue; // 刚被释放：直接重试
+      }
+      if (stale) {
+        try { rmdirSync(lockDir); } catch { /* 别人先清掉了 */ }
+        continue;
+      }
+      if (Date.now() > deadline) {
+        throw new Error(`timed out waiting for another framedelta run on ${outDir}`);
+      }
+      await new Promise((ok) => setTimeout(ok, LOCK_POLL_MS));
+    }
+  }
+  // 持锁期间投心跳：长时间跑 Python 时，等待方不能把「还活着」误判成陈旧锁。
+  const heartbeat = setInterval(() => {
+    try {
+      const now = new Date();
+      utimesSync(lockDir, now, now);
+    } catch { /* 锁已不在：清理方会接管 */ }
+  }, LOCK_HEARTBEAT_MS);
+  heartbeat.unref?.();
   try {
-    writeFileSync(join(outDir, RUN_STAMP), JSON.stringify({
-      schema: 1,
+    return await fn();
+  } finally {
+    clearInterval(heartbeat);
+    try { rmdirSync(lockDir); } catch { /* 已清理 */ }
+  }
+}
+
+/**
+ * 显式 `out` 的复用判据：参数、脚本版本、输入身份、digest 内容必须全部对得上。
+ * 没有戳（旧产物）时返回 false，强制重跑一次并补戳；写不了戳也按 false 处理。
+ *
+ * `inputFp` 是调用方在跑之前快照的 `inputFingerprint(input)`；`digestHash` 是
+ * 磁盘上这份 digest.json 的内容哈希。两个都绑上，才挡得住「同一 out 换输入」和
+ * 「旧戳命中新 digest」（CLI / 另一个实例覆盖过产物）。
+ */
+export function runStampMatches(outDir, { key, fps, maxFrames, script = SCRIPT_PATH,
+  inputFp = null, digestHash = null } = {}) {
+  try {
+    const stamp = JSON.parse(readFileSync(join(outDir, RUN_STAMP), 'utf8'));
+    return stamp.schema === RUN_STAMP_SCHEMA
+      && stamp.key === (key ?? null)
+      && stamp.fps === (fps ?? null)
+      && stamp.maxFrames === (maxFrames ?? null)
+      && stamp.script === scriptFingerprint(script)
+      && stamp.input === (inputFp ?? null)
+      && stamp.digest === (digestHash ?? null);
+  } catch {
+    return false;
+  }
+}
+
+export function writeRunStamp(outDir, { key, fps, maxFrames, script = SCRIPT_PATH,
+  inputFp = null, digestHash = null }) {
+  const stampPath = join(outDir, RUN_STAMP);
+  const tmp = `${stampPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify({
+      schema: RUN_STAMP_SCHEMA,
       key: key ?? null,
       fps: fps ?? null,
       maxFrames: maxFrames ?? null,
       script: scriptFingerprint(script),
+      input: inputFp ?? null,
+      digest: digestHash ?? null,
     }, null, 2), 'utf8');
-  } catch { /* 戳写不了就下次重跑，不能让产物本身失败 */ }
+    // 临时文件 + 原子 rename：并发读者/崩溃都不会看到半截戳
+    renameSync(tmp, stampPath);
+  } catch {
+    // 戳写不了就下次重跑，不能让产物本身失败；顺手清掉临时文件
+    try { unlinkSync(tmp); } catch { /* 不存在就算了 */ }
+  }
 }
 
 /**
@@ -343,7 +441,8 @@ function readMainImage(outDir) {
  * @returns {Promise<{text: string, sheet: Buffer|null, outDir: string, digest: object, meta: object, reused: boolean}>}
  *   `sheet` 是主图（annotated.png 优先，退回 sheet.png），不是「一定是总览拼图」的意思。
  */
-export async function runFramedelta({ args = {}, ctx, exec, config = {}, env = process.env, script = SCRIPT_PATH }) {
+export async function runFramedelta({ args = {}, ctx, exec, config = {}, env = process.env,
+  script = SCRIPT_PATH, runner = runPython }) {
   const bases = [await sessionCwd(ctx, exec), process.cwd()];
   const input = resolveInput(args.input, bases);
 
@@ -351,25 +450,70 @@ export async function runFramedelta({ args = {}, ctx, exec, config = {}, env = p
   const fps = normalisePositive(args.fps, 'fps');
   const maxFrames = normaliseCount(args.maxFrames, 'maxFrames', 1, 100_000);
 
+  // 输入身份在跑之前快照一次：跑的过程中素材被改，下一次的指纹就对不上，不会误复用。
+  const inputFp = inputFingerprint(input);
   const explicitOut = Boolean(args.out);
   const outDir = explicitOut
     ? resolve(bases[0], String(args.out))
     : outDirFor({ input, key, fps, maxFrames, script, env });
   const digestPath = join(outDir, DIGEST);
-  const reusable = existsSync(digestPath) && digestIsFresh(digestPath, input)
-    && (!explicitOut || runStampMatches(outDir, { key, fps, maxFrames, script }));
 
+  /** 复用判据：新鲜度 + digest.source + 显式 out 的戳（输入 / 参数 / 脚本 / digest 哈希）。 */
+  const tryReuse = () => {
+    if (!existsSync(digestPath) || !digestIsFresh(digestPath, input)) return null;
+    try {
+      const raw = readFileSync(digestPath);
+      const digest = JSON.parse(raw.toString('utf8'));
+      const digestHash = digestFingerprint(raw);
+      // digest 自己也要说「是这次输入」：显式 out 换输入时，只比 mtime 会拿到别人的产物。
+      if (!samePath(digest?.source, input)) return null;
+      if (explicitOut && !runStampMatches(outDir, {
+        key, fps, maxFrames, script, inputFp, digestHash,
+      })) return null;
+      return { digest, digestHash };
+    } catch {
+      return null;
+    }
+  };
+
+  let reuse = tryReuse();
+  let digest = reuse?.digest ?? null;
   let run = { ms: 0 };
-  if (!reusable) run = await runPython({ script, input, outDir, key, fps, maxFrames, config, env });
+  if (!reuse) {
+    // 查 → 跑 → 读 → 落戳 整段持锁：宿主层的并发标记管不到第二个实例 / CLI / 两个进程。
+    await withOutLock(outDir, async () => {
+      // 等锁期间别人可能刚算完：拿到锁后先再判一次，能复用就别重复跑。
+      const again = tryReuse();
+      if (again) {
+        reuse = again;
+        digest = again.digest;
+        return;
+      }
+      run = await runner({ script, input, outDir, key, fps, maxFrames, config, env });
 
-  let digest;
-  try {
-    digest = JSON.parse(readFileSync(digestPath, 'utf8'));
-  } catch (error) {
-    throw new Error(`framedelta.py finished but ${digestPath} is unreadable: ${error?.message ?? error}`);
+      let raw;
+      try {
+        raw = readFileSync(digestPath);
+      } catch (error) {
+        throw new Error(`framedelta.py finished but ${digestPath} is unreadable: ${error?.message ?? error}`);
+      }
+      try {
+        digest = JSON.parse(raw.toString('utf8'));
+      } catch (error) {
+        throw new Error(`framedelta.py finished but ${digestPath} is unreadable: ${error?.message ?? error}`);
+      }
+      // 锁只管遵守它的进程；手跑 CLI 仍可能覆盖同一个 out。digest 不是这次输入的就报错。
+      if (!samePath(digest?.source, input)) {
+        throw new Error(`another process wrote ${digestPath} (source ${digest?.source ?? '?'})`
+          + ' while this run was in progress');
+      }
+      // 先确认 digest 可读、且是这次输入的结果，再落戳：半成品的戳会让下一次误复用。
+      if (explicitOut) {
+        writeRunStamp(outDir, { key, fps, maxFrames, script, inputFp, digestHash: digestFingerprint(raw) });
+      }
+    });
   }
-  // 先确认 digest 可读再落戳：半成品的戳会让下一次误以为「这组参数已经算过」。
-  if (!reusable) writeRunStamp(outDir, { key, fps, maxFrames, script });
+  const reusable = Boolean(reuse);
 
   // 主图只回一张：annotated 优先。两张都缺失时调用方仍拿到文本，index.js 会追加说明。
   const sheet = readMainImage(outDir);

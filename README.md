@@ -86,7 +86,7 @@ framedelta({ input: "...", maxFrames: 90 })    # 长素材先稀释
 ```
 python tools/test_budget.py && python tools/test_fades.py && python tools/test_resample.py
 python tools/test_jump_bg.py && python tools/test_grid_ncc.py
-node --test plugins/dsh-framedelta/test
+node --test plugins/dsh-framedelta/test/run-cache.test.mjs
 python tools/regress.py --quick      # 需要本地素材
 python tools/calib.py                # 拼接已知切点的视频片段，扫阈值出精确率/召回
 node tools/check-public-docs.mjs     # 公开文档守卫（CI 也跑；发版前必跑）

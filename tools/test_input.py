@@ -224,13 +224,23 @@ def test_timeouts():
 
 
 def test_bad_fps():
-    """负数 / 0 fps：argparse 直接拒绝，不给 IndexError traceback。"""
+    """负数 / 0 / nan / inf fps、非正 max-frames / key：argparse 直接拒绝，不给 traceback。"""
     fails = 0
-    p = run_tool(CASES / "base.mp4", CASES / "out_bad_fps", extra=("--fps", "-1"))
-    fails += not check("--fps -1：退出码 2", p.returncode == 2, "rc=%r" % (p.returncode,))
-    fails += not check("--fps -1：中文错误且无 traceback",
-                       "--fps" in p.stderr and "Traceback" not in p.stderr,
-                       "stderr=%r" % (p.stderr[-200:],))
+    cases = [
+        (("--fps", "-1"), "--fps", "--fps -1"),
+        (("--fps", "nan"), "--fps", "--fps nan"),
+        (("--fps", "inf"), "--fps", "--fps inf"),
+        (("--fps", "1e300"), "--fps", "--fps 1e300"),
+        (("--max-frames", "-1"), "--max-frames", "--max-frames -1"),
+        (("--max-frames", "0"), "--max-frames", "--max-frames 0"),
+        (("--key", "0"), "--key", "--key 0"),
+    ]
+    for extra, flag, label in cases:
+        p = run_tool(CASES / "base.mp4", CASES / "out_bad_arg", extra=extra)
+        fails += not check("%s：退出码 2" % label, p.returncode == 2, "rc=%r" % (p.returncode,))
+        fails += not check("%s：中文错误且无 traceback" % label,
+                           flag in p.stderr and "Traceback" not in p.stderr,
+                           "stderr=%r" % (p.stderr[-200:],))
     return fails
 
 
