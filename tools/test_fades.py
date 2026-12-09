@@ -15,7 +15,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gif_digest import fade_events  # noqa: E402
+from gif_digest import TH, _merge_fades, fade_events  # noqa: E402
 
 FAILED = []
 DT = 100.0
@@ -122,18 +122,46 @@ def test_skip_spans():
     check_true("与 drift 重叠却重复报：%r" % ev, not ev, "%r" % ev)
 
 
+def test_merge_fields_consistent():
+    """blank 覆盖 gradual 时，区间/时长/中点必须一起重算，不能只改 start_ms。"""
+    gradual = {"mode": "gradual", "start_frame": 10, "end_frame": 20,
+               "start_ms": 1000.0, "end_ms": 1200.0, "mid_ms": 1100.0,
+               "duration_ms": 200.0, "changed_frac": 0.4, "pairs": 5,
+               "luma_a": 100.0, "luma_b": 180.0, "max_pair_frac": 0.3, "jump_inside": 0}
+    blank = {"mode": "blank", "start_frame": 12, "end_frame": 25,
+             "start_ms": 1050.0, "end_ms": 1300.0, "mid_ms": 1175.0,
+             "duration_ms": 250.0, "changed_frac": 0.6, "pairs": 4,
+             "luma_a": 90.0, "luma_b": 240.0, "max_pair_frac": 0.5, "jump_inside": 0}
+    out = _merge_fades([gradual, blank], TH)
+    check_true("合并后不是一条：%r" % out, len(out) == 1, "%r" % out)
+    if len(out) != 1:
+        return
+    ev = out[0]
+    check_true("合并后 mode 不是 blank：%r" % ev["mode"], ev["mode"] == "blank")
+    check_true("start_frame 没取两段更早的：%r" % ev["start_frame"], ev["start_frame"] == 10)
+    check_true("end_frame 没取两段更晚的：%r" % ev["end_frame"], ev["end_frame"] == 25)
+    check_true("start_ms 没取两段更早的：%r" % ev["start_ms"], ev["start_ms"] == 1000.0)
+    check_true("end_ms 没取两段更晚的：%r" % ev["end_ms"], ev["end_ms"] == 1300.0)
+    check_true("duration_ms 与区间不一致：%r" % ev["duration_ms"],
+               ev["duration_ms"] == ev["end_ms"] - ev["start_ms"])
+    check_true("mid_ms 没按新区间重算：%r" % ev["mid_ms"],
+               ev["mid_ms"] == (ev["start_ms"] + ev["end_ms"]) / 2.0)
+    check_true("luma_a 没取更早那段：%r" % ev["luma_a"], ev["luma_a"] == 100.0)
+    check_true("luma_b 没取更晚那段：%r" % ev["luma_b"], ev["luma_b"] == 240.0)
+
+
 def main():
     for fn in (test_gradual_found, test_quiet_too_short, test_jump_inside_suppressed,
                test_too_long_segment, test_blank_tail, test_flash_not_blank,
-               test_short_input_off, test_skip_spans):
+               test_short_input_off, test_skip_spans, test_merge_fields_consistent):
         fn()
     if FAILED:
         print("FAIL %d 条：" % len(FAILED))
         for f in FAILED:
             print("  - " + f)
         return 1
-    print("PASS 8 组检查（渐变检出 / 短静段不报 / jump 抑制 / 超长段不报 / 白场塌陷"
-          " / 闪白不算 / ≤5s 关闭 / 与 drift 去重）")
+    print("PASS 9 组检查（渐变检出 / 短静段不报 / jump 抑制 / 超长段不报 / 白场塌陷"
+          " / 闪白不算 / ≤5s 关闭 / 与 drift 去重 / 合并字段自洽）")
     return 0
 
 

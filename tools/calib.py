@@ -8,6 +8,8 @@
 用法：
     python tools/calib.py               # 取帧 → 拼序列 → 测量 → 扫参 → 报告
     python tools/calib.py --keep        # 保留临时帧（默认跑完删掉）
+    python tools/calib.py --pools runs/calib/pools.local.json
+                                         # 用本地替代素材覆盖同名池（原素材被清理时）
 
 依赖 ffmpeg / ffprobe。报告写到 runs/calib/report.json。
 """
@@ -65,13 +67,20 @@ def grab(path: str, ss: float, seconds: float, fps: float = FPS, width: int = WI
     return np.frombuffer(raw, np.uint8, count=n * fb).reshape(n, h, width, 3).copy()
 
 
-def build_pools(tmp: Path, fps: float = FPS):
+def build_pools(spec=POOLS, fps: float = FPS):
     pools = {}
     size = (WIDTH, int(round(WIDTH * 9 / 16 / 2)) * 2)   # 统一到 400×224，方便拼接
-    for name, path, ss, sec in POOLS:
-        if not Path(path).exists():
+    for name, path, ss, sec in spec:
+        src = Path(path)
+        if not src.exists():
+            # 原素材被清理时，允许用工作区里的专用测试副本（runs/ 已 ignore）。
+            alt = ROOT / "runs" / "local" / "calib_sources" / src.name
+            if alt.exists():
+                print(f"pool {name:9s} 用本地副本 {alt}", flush=True)
+                src = alt
+        if not src.exists():
             raise SystemExit(f"素材不存在：{path}")
-        frames = grab(path, ss, sec, fps=fps)
+        frames = grab(str(src), ss, sec, fps=fps)
         from PIL import Image
         frames = np.stack([np.asarray(Image.fromarray(f).resize(size, Image.BILINEAR))
                            for f in frames])
@@ -184,12 +193,25 @@ def evaluate(metrics, params):
             "tp": tp, "fp": fp, "fn": fn, "per_category": per_cat}
 
 
+def apply_pool_overrides(path):
+    """用 JSON 覆盖同名池的素材：{name: {path, ss, sec}}，没写的字段沿用默认。"""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    spec = []
+    for name, src, ss, sec in POOLS:
+        o = raw.get(name) or {}
+        spec.append((name, o.get("path", src), float(o.get("ss", ss)), float(o.get("sec", sec))))
+    return spec
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--fps", type=float, default=FPS)
+    ap.add_argument("--pools", default=None,
+                    help="JSON：{池名: {path, ss, sec}}；原素材被清理时用本地替代池")
     a = ap.parse_args(argv)
 
-    pools = build_pools(None, a.fps)
+    pool_spec = apply_pool_overrides(a.pools) if a.pools else POOLS
+    pools = build_pools(pool_spec, a.fps)
 
     rng = np.random.default_rng(20261107)
     seqs = compose(pools, rng)
