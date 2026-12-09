@@ -80,12 +80,15 @@ def red_corner(rgb: np.ndarray):
                        "left" if xs.mean() < w / 2 else "right")), int(m.sum())
 
 
-def run_tool(inp: Path, out: Path):
-    return subprocess.run([sys.executable, str(TOOL), str(inp), "--out", str(out), "--quiet"],
+def run_tool(inp: Path, out: Path, extra=()):
+    return subprocess.run([sys.executable, str(TOOL), str(inp), "--out", str(out), "--quiet",
+                           *extra],
                           capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
-def test_parse_rate(fails):
+def test_parse_rate():
+    """纯函数：尾逗号 / NTSC 分数 / 0/0 / 空串都不该抛。"""
+    fails = 0
     cases = [
         ("30/1,", 30.0, "尾逗号"),
         ("30000/1001", 29.97, "NTSC 分数"),
@@ -121,10 +124,12 @@ def test_parse_rate(fails):
     fails += not check("side_data 优先于 tags（-90 → 270）", rot == 270, "rot=%r" % (rot,))
     rot = g._rotation_of({})
     fails += not check("没有旋转信息 → 0", rot == 0, "rot=%r" % (rot,))
+    return fails
 
 
-def test_corrupt_input(fails):
+def test_corrupt_input():
     """坏 GIF / 不是视频的 mp4：SystemExit 给中文提示，不让 traceback 当主输出。"""
+    fails = 0
     bad_gif = CASES / "bad.gif"
     bad_gif.write_bytes(b"GIF89a" + b"\x00" * 64)
     p = run_tool(bad_gif, CASES / "out_bad_gif")
@@ -140,9 +145,11 @@ def test_corrupt_input(fails):
     fails += not check("坏 mp4：中文提示且无 traceback",
                        "ffprobe" in p.stderr and "Traceback" not in p.stderr,
                        "stderr=%r" % (p.stderr[-200:],))
+    return fails
 
 
-def test_rotation(fails):
+def test_rotation():
+    fails = 0
     n0 = None
     for rot, corner in EXPECT_CORNER.items():
         src = CASES / f"rot{rot}.mp4"
@@ -186,6 +193,45 @@ def test_rotation(fails):
             fails += not check("rot%d：vfr_suspect 为 false（CFR 样本）" % rot,
                                meta.get("vfr_suspect") is False,
                                "got=%r" % (meta.get("vfr_suspect"),))
+    return fails
+
+
+def test_timeouts():
+    """子进程超时：把阈值压到 1ms，必须给中文 SystemExit，不能挂进程。"""
+    old_probe, old_ff = g.FFPROBE_TIMEOUT_S, g.FFMPEG_TIMEOUT_S
+    fails = 0
+    try:
+        g.FFPROBE_TIMEOUT_S = 0.001
+        try:
+            g.probe_video(CASES / "base.mp4")
+            fails += not check("ffprobe 超时没有抛 SystemExit", False)
+        except SystemExit as e:
+            fails += not check("ffprobe 超时给中文提示", "ffprobe" in str(e),
+                               str(e).splitlines()[0][:80])
+
+        g.FFPROBE_TIMEOUT_S = old_probe
+        g.FFMPEG_TIMEOUT_S = 0.001
+        try:
+            g.load_video(CASES / "base.mp4")
+            fails += not check("ffmpeg 超时没有抛 SystemExit", False)
+        except SystemExit as e:
+            fails += not check("ffmpeg 超时给中文提示", "ffmpeg" in str(e),
+                               str(e).splitlines()[0][:80])
+    finally:
+        g.FFPROBE_TIMEOUT_S = old_probe
+        g.FFMPEG_TIMEOUT_S = old_ff
+    return fails
+
+
+def test_bad_fps():
+    """负数 / 0 fps：argparse 直接拒绝，不给 IndexError traceback。"""
+    fails = 0
+    p = run_tool(CASES / "base.mp4", CASES / "out_bad_fps", extra=("--fps", "-1"))
+    fails += not check("--fps -1：退出码 2", p.returncode == 2, "rc=%r" % (p.returncode,))
+    fails += not check("--fps -1：中文错误且无 traceback",
+                       "--fps" in p.stderr and "Traceback" not in p.stderr,
+                       "stderr=%r" % (p.stderr[-200:],))
+    return fails
 
 
 def main(argv=None):
@@ -196,7 +242,7 @@ def main(argv=None):
 
     fails = 0
     CASES.mkdir(parents=True, exist_ok=True)
-    test_parse_rate(fails)
+    fails += test_parse_rate()
 
     if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
         # 2026-11-09 追出来的坑：ubuntu-latest 镜像没有 ffmpeg，本脚本原来打印 SKIP 后
@@ -207,8 +253,10 @@ def main(argv=None):
         print("SKIP  mp4 用例（本机没有 ffmpeg / ffprobe）")
     else:
         make_src()
-        test_rotation(fails)
-        test_corrupt_input(fails)
+        fails += test_rotation()
+        fails += test_corrupt_input()
+        fails += test_timeouts()
+        fails += test_bad_fps()
 
     print("\n%s" % ("ALL PASS" if not fails else "%d FAIL" % fails))
     return 0 if not fails else 1

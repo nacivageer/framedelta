@@ -69,6 +69,12 @@ jobs:
           python tools/test_budget.py
           python tools/test_fades.py
           python tools/test_resample.py
+          python tools/test_jump_bg.py
+          python tools/test_grid_ncc.py
+
+      # 插件侧缓存契约：显式 out 换参数要重跑、默认缓存键要带脚本版本。
+      - name: Plugin cache tests
+        run: node --test plugins/dsh-framedelta/test
 
       # A 交付 test_input.py 后自动接上；mp4 旋转用例需要 ffmpeg/ffprobe。
       # --require-ffmpeg：缺依赖时让 CI 红，不再「SKIP 但 success」。
