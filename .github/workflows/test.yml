@@ -16,6 +16,10 @@ jobs:
   test:
     name: ${{ matrix.os }} · py${{ matrix.python }}
     runs-on: ${{ matrix.os }}
+    env:
+      # Windows runner 的默认 stdout 是 cp1252，测试里的中文 PASS 行会
+      # UnicodeEncodeError；UTF-8 模式让四腿行为一致。
+      PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -74,7 +78,7 @@ jobs:
 
       # 插件侧缓存契约：显式 out 换参数要重跑、默认缓存键要带脚本版本。
       - name: Plugin cache tests
-        run: node --test plugins/dsh-framedelta/test
+        run: node --test plugins/dsh-framedelta/test/run-cache.test.mjs
 
       # A 交付 test_input.py 后自动接上；mp4 旋转用例需要 ffmpeg/ffprobe。
       # --require-ffmpeg：缺依赖时让 CI 红，不再「SKIP 但 success」。
