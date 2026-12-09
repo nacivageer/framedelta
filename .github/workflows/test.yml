@@ -43,6 +43,11 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
+      # 根目录 gif_digest.py 与插件副本必须逐字节一致：单测测的是根目录那份，插件
+      # 实际跑的是副本；漂移时不能等发版才发现（2026-12-10 交叉审计 #5）。
+      - name: Plugin copy in sync
+        run: python tools/sync_plugin.py --check
+
       # 2026-11-09 追查：ubuntu-latest(24.04) 镜像里没有 ffmpeg，原来那步
       # `ffmpeg -version | head -n 1` 在默认 bash -e（无 pipefail）下拿 head 的 0 当成功，
       # 于是 ubuntu 腿的 Input tests 一直在走「缺 ffmpeg → SKIP」的静默分支。

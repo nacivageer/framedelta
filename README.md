@@ -86,7 +86,7 @@ framedelta({ input: "...", maxFrames: 90 })    # 长素材先稀释
 ```
 python tools/test_budget.py && python tools/test_fades.py && python tools/test_resample.py
 python tools/test_jump_bg.py && python tools/test_grid_ncc.py
-node --test plugins/dsh-framedelta/test
+node --test plugins/dsh-framedelta/test/run-cache.test.mjs
 python tools/regress.py --quick      # 将测试 GIF 放在 runs/local/gifs/ 下
 python tools/calib.py                # 需在 runs/local/ 放置 bili2.mp4、tutorial.mp4 和 draw.mp4
 node tools/check-public-docs.mjs     # 公开文档守卫（CI 也跑；发版前必跑）
