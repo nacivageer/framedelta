@@ -10,7 +10,7 @@
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +24,11 @@ const DIGEST = 'digest.json';
 const SHEET = 'sheet.png';
 /** 主图：代表帧 + 运动箭头，比全量网格更省读图成本，也直接对上文本里的 picks。 */
 const ANNOTATED = 'annotated.png';
+/**
+ * 显式 `out` 的参数戳。digest.json 的 mtime 只说明「比输入新」，
+ * 不说明「是这组参数算的」；没有它，改 key/fps/maxFrames 后会静默复用旧产物。
+ */
+const RUN_STAMP = '.framedelta-run.json';
 
 /** execFile 的上限：工具本身给宿主 900s，这里留 30s 收尾。 */
 const PY_TIMEOUT_MS = 870_000;
@@ -121,17 +126,56 @@ function digestIsFresh(digestPath, input) {
   }
 }
 
+/** 脚本内容指纹：插件升级 / 手改脚本后，旧缓存不能继续冒充新结果。 */
+function scriptFingerprint(script) {
+  try {
+    return createHash('sha1').update(readFileSync(script)).digest('hex').slice(0, 12);
+  } catch {
+    return 'missing';
+  }
+}
+
 /**
- * 同一次调用（同一文件、同一 mtime、同一组参数）落到同一个目录，第二次直接复用产物。
- * 缓存键里带 mtime 与 size：素材一改就换目录，不会读到上一次的数字。
+ * 显式 `out` 的复用判据：参数与脚本版本必须对得上。
+ * 没有戳（旧产物）时返回 false，强制重跑一次并补戳；写不了戳也按 false 处理。
  */
-export function outDirFor({ input, key, fps, maxFrames, env = process.env }) {
+export function runStampMatches(outDir, { key, fps, maxFrames, script = SCRIPT_PATH }) {
+  try {
+    const stamp = JSON.parse(readFileSync(join(outDir, RUN_STAMP), 'utf8'));
+    return stamp.schema === 1
+      && stamp.key === (key ?? null)
+      && stamp.fps === (fps ?? null)
+      && stamp.maxFrames === (maxFrames ?? null)
+      && stamp.script === scriptFingerprint(script);
+  } catch {
+    return false;
+  }
+}
+
+export function writeRunStamp(outDir, { key, fps, maxFrames, script = SCRIPT_PATH }) {
+  try {
+    writeFileSync(join(outDir, RUN_STAMP), JSON.stringify({
+      schema: 1,
+      key: key ?? null,
+      fps: fps ?? null,
+      maxFrames: maxFrames ?? null,
+      script: scriptFingerprint(script),
+    }, null, 2), 'utf8');
+  } catch { /* 戳写不了就下次重跑，不能让产物本身失败 */ }
+}
+
+/**
+ * 同一次调用（同一文件、同一 mtime、同一组参数、同一版脚本）落到同一个目录，
+ * 第二次直接复用产物。缓存键里带 mtime / size / 脚本指纹：素材或代码一改就换目录。
+ */
+export function outDirFor({ input, key, fps, maxFrames, script = SCRIPT_PATH, env = process.env }) {
   const hash = createHash('sha1')
     .update(JSON.stringify({
       p: inputFingerprint(input),
       key: key ?? null,
       fps: fps ?? null,
       maxFrames: maxFrames ?? null,
+      script: scriptFingerprint(script),
     }))
     .digest('hex')
     .slice(0, 10);
@@ -307,9 +351,13 @@ export async function runFramedelta({ args = {}, ctx, exec, config = {}, env = p
   const fps = normalisePositive(args.fps, 'fps');
   const maxFrames = normaliseCount(args.maxFrames, 'maxFrames', 1, 100_000);
 
-  const outDir = args.out ? resolve(bases[0], String(args.out)) : outDirFor({ input, key, fps, maxFrames, env });
+  const explicitOut = Boolean(args.out);
+  const outDir = explicitOut
+    ? resolve(bases[0], String(args.out))
+    : outDirFor({ input, key, fps, maxFrames, script, env });
   const digestPath = join(outDir, DIGEST);
-  const reusable = existsSync(digestPath) && digestIsFresh(digestPath, input);
+  const reusable = existsSync(digestPath) && digestIsFresh(digestPath, input)
+    && (!explicitOut || runStampMatches(outDir, { key, fps, maxFrames, script }));
 
   let run = { ms: 0 };
   if (!reusable) run = await runPython({ script, input, outDir, key, fps, maxFrames, config, env });
@@ -320,6 +368,8 @@ export async function runFramedelta({ args = {}, ctx, exec, config = {}, env = p
   } catch (error) {
     throw new Error(`framedelta.py finished but ${digestPath} is unreadable: ${error?.message ?? error}`);
   }
+  // 先确认 digest 可读再落戳：半成品的戳会让下一次误以为「这组参数已经算过」。
+  if (!reusable) writeRunStamp(outDir, { key, fps, maxFrames, script });
 
   // 主图只回一张：annotated 优先。两张都缺失时调用方仍拿到文本，index.js 会追加说明。
   const sheet = readMainImage(outDir);
