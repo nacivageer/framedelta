@@ -5,7 +5,7 @@
 它回答「画面在哪一刻变了、变了几次、变了多大面积、位移多少」，
 **不**回答「这里切了镜头」——`jump` 是量出来的尖峰，不是剪辑点。
 
-状态：`0.1.0-alpha.2`（2026-11-10）——核心测量可用；溶解识别与长视频支持还没做；密集切换与溶解素材上「次数」不可靠（见「已知限制」）。
+状态：`0.1.0-alpha.3`（2026-12-09）——核心测量可用；溶解识别与长视频支持还没做；密集切换与溶解素材上「次数」不可靠（见「已知限制」）。
 
 ## English
 
@@ -85,6 +85,8 @@ framedelta({ input: "...", maxFrames: 90 })    # 长素材先稀释
 
 ```
 python tools/test_budget.py && python tools/test_fades.py && python tools/test_resample.py
+python tools/test_jump_bg.py && python tools/test_grid_ncc.py
+node --test plugins/dsh-framedelta/test
 python tools/regress.py --quick      # 需要本地素材
 python tools/calib.py                # 拼接已知切点的视频片段，扫阈值出精确率/召回
 node tools/check-public-docs.mjs     # 公开文档守卫（CI 也跑；发版前必跑）
