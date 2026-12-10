@@ -15,8 +15,9 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { SCRIPT_PATH, outDirFor, runFramedelta, runStampMatches, writeRunStamp } from '../run.js';
@@ -209,6 +210,32 @@ test('runFramedelta：默认缓存目录也拒绝 source 不匹配的 digest', a
     assert.equal(res.reused, false, 'source 不是本输入的 digest 不能复用');
     assert.equal(res.digest.source, input, '必须重跑出本输入的 digest');
     assert.equal(calls.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runFramedelta：持锁进程已死时立刻接管，不等 stale', async () => {
+  const dir = tempDir();
+  try {
+    const input = inputFile(dir);
+    const out = join(dir, 'out');
+    const lock = join(out, '.framedelta-lock');
+    mkdirSync(lock, { recursive: true });
+    // 拿一个确定已经退出的 PID：spawnSync 的子进程跑完即被回收。
+    const dead = spawnSync(process.execPath, ['-e', '']).pid;
+    writeFileSync(join(lock, 'owner.json'), JSON.stringify({
+      pid: dead, host: hostname(), startedAt: Date.now(),
+    }), 'utf8');
+
+    const calls = [];
+    const started = Date.now();
+    const res = await runFramedelta({ args: { input, out }, runner: fakeRunner(calls) });
+    const took = Date.now() - started;
+    assert.equal(res.reused, false, '死锁不应被当成复用');
+    assert.equal(calls.length, 1, '应该真的跑一次');
+    assert.ok(took < 2000, `等了 ${took}ms：持锁进程已死，应该立刻接管`);
+    assert.equal(existsSync(lock), false, '跑完应释放锁');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

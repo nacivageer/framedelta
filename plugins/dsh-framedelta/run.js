@@ -10,9 +10,9 @@
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync,
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync,
   statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -39,12 +39,17 @@ const RUN_STAMP_SCHEMA = 2;
  * 持锁期间每 30s 摸一次锁目录的 mtime（心跳）；超过 LOCK_STALE_MS 没动静就按
  * 崩溃清理。正常等待超过 LOCK_TIMEOUT_MS 则报错，而不是无限挂住（一次 Python
  * 最长 870s，16 分钟的等待上限够一个正常的持锁者收尾）。
+ * 以前持锁进程被杀后要等 LOCK_STALE_MS（5 分钟）才被接管；现在持锁者把 PID 写进
+ * 锁目录，同机的等待方一眼能判「没人了」，立刻接管。
  */
 const RUN_LOCK = '.framedelta-lock';
+/** 锁目录里的持有者快照：同机时用 PID 判断「持锁进程还在不在」。 */
+const LOCK_OWNER = 'owner.json';
 const LOCK_POLL_MS = 100;
 const LOCK_TIMEOUT_MS = 16 * 60 * 1000;
 const LOCK_STALE_MS = 5 * 60 * 1000;
 const LOCK_HEARTBEAT_MS = 30 * 1000;
+const HOST = hostname();
 
 /** execFile 的上限：工具本身给宿主 900s，这里留 30s 收尾。 */
 const PY_TIMEOUT_MS = 870_000;
@@ -168,30 +173,62 @@ function samePath(a, b) {
 }
 
 /**
+ * 持锁进程是否还活着。`process.kill(pid, 0)` 只探活、不发信号：进程不在抛 ESRCH，
+ * 没有权限（进程还活着）抛 EPERM。Windows 上走 OpenProcess，语义相同。
+ */
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+/**
  * 同一个 `out` 的跨进程串行锁。
  *
  * 锁目录用 mkdir 原子创建；EEXIST 表示别的进程正在「跑 Python → 读 digest → 落戳」。
- * 持锁期间每 LOCK_HEARTBEAT_MS 摸一次锁目录的 mtime；超过 LOCK_STALE_MS 没动静
- * 才按崩溃清理（正常跑 Python 可能 10 分钟以上，不能只看目录年龄）。
+ * 持锁者把 `{pid, host}` 写进锁目录的 owner.json：同机的等待方先看 PID，持锁进程
+ * 已经死了就立刻接管，不必等 LOCK_STALE_MS（2026-12-10：被杀后旧锁让下一次调用空等 5 分钟）。
+ * PID 活着、跨机、或读不到 owner 时退回 mtime：持锁期间每 LOCK_HEARTBEAT_MS 摸一次
+ * 锁目录的 mtime，超过 LOCK_STALE_MS 没动静才按崩溃清理。正常等待超过 LOCK_TIMEOUT_MS
+ * 则报错，而不是无限挂住（一次 Python 最长 870s，16 分钟的等待上限够一个正常的持锁者收尾）。
+ *
+ * 心跳与释放都先核对 owner.json 的 PID：锁被清理方接管后，原来的持锁者不能再摸
+ * 别人的锁、也不能在收尾时删掉别人的锁。
  */
 async function withOutLock(outDir, fn) {
   mkdirSync(outDir, { recursive: true });
   const lockDir = join(outDir, RUN_LOCK);
+  const ownerFile = join(lockDir, LOCK_OWNER);
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
   for (;;) {
     try {
       mkdirSync(lockDir);
+      // 先写持有者再干活：被杀后下一个调用能靠 PID 立刻判定「没人持锁」。
+      try {
+        writeFileSync(ownerFile, JSON.stringify({
+          pid: process.pid, host: HOST, startedAt: Date.now(),
+        }), 'utf8');
+      } catch { /* owner 写不了就退回 mtime 判陈旧 */ }
       break;
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
       let stale = false;
+      let owner = null;
       try {
-        stale = Date.now() - statSync(lockDir).mtimeMs > LOCK_STALE_MS;
+        owner = JSON.parse(readFileSync(ownerFile, 'utf8'));
+      } catch { /* 持有者还没来得及写 owner：按 mtime 判 */ }
+      try {
+        if (owner && owner.host === HOST) stale = !pidAlive(owner.pid);
+        if (!stale) stale = Date.now() - statSync(lockDir).mtimeMs > LOCK_STALE_MS;
       } catch {
         continue; // 刚被释放：直接重试
       }
       if (stale) {
-        try { rmdirSync(lockDir); } catch { /* 别人先清掉了 */ }
+        try { rmSync(lockDir, { recursive: true, force: true }); } catch { /* 别人先清掉了 */ }
         continue;
       }
       if (Date.now() > deadline) {
@@ -201,7 +238,16 @@ async function withOutLock(outDir, fn) {
     }
   }
   // 持锁期间投心跳：长时间跑 Python 时，等待方不能把「还活着」误判成陈旧锁。
+  const ownLock = () => {
+    try {
+      const owner = JSON.parse(readFileSync(ownerFile, 'utf8'));
+      return owner?.pid === process.pid && owner?.host === HOST;
+    } catch {
+      return false; // owner 没了 = 锁已被清理方接管
+    }
+  };
   const heartbeat = setInterval(() => {
+    if (!ownLock()) return;
     try {
       const now = new Date();
       utimesSync(lockDir, now, now);
@@ -212,7 +258,9 @@ async function withOutLock(outDir, fn) {
     return await fn();
   } finally {
     clearInterval(heartbeat);
-    try { rmdirSync(lockDir); } catch { /* 已清理 */ }
+    if (ownLock()) {
+      try { rmSync(lockDir, { recursive: true, force: true }); } catch { /* 已清理 */ }
+    }
   }
 }
 
