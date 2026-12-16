@@ -139,9 +139,19 @@ function buildTool(ctx, config) {
   };
 }
 
-export async function apply(ctx, config = {}) {
+export async function apply(ctx, config = {}, options = {}) {
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs
+    : APPLY_TIMEOUT_MS;
+  // Promise.race 只让 apply 不再等，不能取消 registerAll。
+  // 超时标记让迟到的 registerAll 在 loadDefineTool 返回后立刻退出，不把工具偷偷注册进宿主。
+  const state = { expired: false };
   try {
-    return await withTimeout(registerAll(ctx, config), APPLY_TIMEOUT_MS);
+    return await withTimeout(
+      registerAll(ctx, config, () => state.expired),
+      timeoutMs,
+      () => { state.expired = true; },
+    );
   } catch (error) {
     // 最坏的情况是插件不能用，不是应用起不来。
     try {
@@ -153,12 +163,16 @@ export async function apply(ctx, config = {}) {
   }
 }
 
-async function registerAll(ctx, config) {
+async function registerAll(ctx, config, expired = () => false) {
   // 模块在多轮 apply 之间是复用的：每次激活都重新探一遍 Python，
   // 免得"改了配置里的 python 路径，却要等一分钟缓存过期"。
   resetPythonCache();
 
   const defineTool = await loadDefineTool();
+  // 迟到的依赖加载：apply 已按超时返回空 disposer，宿主拿不到这里的清理句柄；
+  // 所以绝不能继续注册。JS 在下面到 return 之间没有 await，不会再被定时器插入。
+  if (expired()) return () => {};
+
   const spec = buildTool(ctx, config);
   const defined = defineTool(spec);
   // 直通实现（裸包名没解析到）时自己翻译形状，否则 register 会因 output.schema 抛错。
@@ -176,10 +190,13 @@ async function registerAll(ctx, config) {
   };
 }
 
-function withTimeout(promise, ms) {
+function withTimeout(promise, ms, onTimeout) {
   let timer;
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`registerAll timed out after ${ms}ms`)), ms);
+    timer = setTimeout(() => {
+      onTimeout?.();
+      reject(new Error(`registerAll timed out after ${ms}ms`));
+    }, ms);
     timer.unref?.();
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
