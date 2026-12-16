@@ -68,11 +68,12 @@ export function resolveInput(input, bases) {
 /* ---- 缓存目录 ------------------------------------------------------------ */
 
 /**
- * 目录输入的内容指纹。
+ * 目录输入的元数据指纹（不是内容哈希）。
  *
- * 目录自己的 mtime 不随子文件「内容被覆盖」变化，只数条目数也不够：帧序列换了同名
- * 文件时，路径 / size / mtime / 条目数可以全都不变，缓存会一直命中旧产物。
- * 所以对每个直接子文件取 `名字|大小|mtime`，排序后一起 hash。
+ * 目录自身 mtime 不随子文件「内容被覆盖」变化，所以对每个直接子文件取
+ * `名字|大小|mtime`，排序后一起 hash，至少能感知改名 / 增减 / 常规改动。
+ * 若替换后的文件连同名、同 size、同 mtime 都保持不变，指纹仍会命中旧缓存；
+ * 要强制重跑请换 out 或更新输入 mtime。
  */
 function dirSignature(path) {
   const rows = [];
@@ -201,8 +202,9 @@ export function writeRunStamp(outDir, { key, fps, maxFrames, script = SCRIPT_PAT
 }
 
 /**
- * 同一次调用（同一文件、同一 mtime、同一组参数、同一版脚本）落到同一个目录，
- * 第二次直接复用产物。缓存键里带 mtime / size / 脚本指纹：素材或代码一改就换目录。
+ * 同一文件元数据（路径 / size / mtime）、同一组参数与同一版脚本落到同一个目录，
+ * 第二次直接复用产物。这是元数据级缓存键，不是内容哈希：同 size 且 mtime 不变的
+ * 原位覆盖仍会命中同一目录；要强制重跑请换 out 或更新输入 mtime。
  */
 export function outDirFor({ input, key, fps, maxFrames, script = SCRIPT_PATH, env = process.env,
   inputFp = null }) {

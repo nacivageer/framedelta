@@ -68,7 +68,7 @@ framedelta({ input: "D:\\clip.mp4" })          # 一次调用 = 一张拼图 + �
 framedelta({ input: "...", maxFrames: 90 })    # 长素材先稀释
 ```
 
-返回里就带图，不用再 `read_image`；同样的输入与参数命中缓存（第二次是瞬时的）。
+返回里就带图，不用再 `read_image`；同输入元数据（路径 + size + mtime）与参数命中缓存（第二次是瞬时的）。这是元数据级指纹、不是内容哈希：若覆盖后 size 与 mtime 都没变，不会被发现；要强制重算就换 `out` 或更新输入 mtime，细节见插件 README。
 **改完 `gif_digest.py` 要跑 `python tools/sync_plugin.py`**——插件跑的是 `plugins/dsh-framedelta/py/` 下的副本，`--check` 会因漂移报错。
 
 ## 已知限制
