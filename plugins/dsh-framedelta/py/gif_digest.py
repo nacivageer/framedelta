@@ -138,10 +138,16 @@ def _natural_key(name: str):
     return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", name)]
 
 
-def _frames_from_pil(im: Image.Image):
+def _frames_from_pil(im: Image.Image, path=None, env=None):
     """PIL 多帧图 → RGB ndarray 列表 + 每帧时长（ms）。"""
     frames, durs = [], []
-    n = getattr(im, "n_frames", 1)
+    n = int(getattr(im, "n_frames", 1) or 1)
+    w, h = im.size
+    # 先看头信息里的帧数和画布尺寸：单张巨图 / 长 GIF 在分配 RGB 数组前就拦截。
+    check_nonvideo_budget(
+        estimate_frame_stack_bytes(n, w, h), path or "<image>", env,
+        f"{n} 帧 × {w}×{h} 像素 × 3 × 2 份",
+    )
     for i in range(n):
         im.seek(i)
         rgb = im.convert("RGB")
@@ -152,25 +158,39 @@ def _frames_from_pil(im: Image.Image):
     return frames, durs, loop
 
 
-def load_gif(path: Path):
-    frames, durs, loop = _pil_frames(path)
+def load_gif(path: Path, env=None):
+    frames, durs, loop = _pil_frames(path, env=env)
     return frames, durs, loop
 
 
-def load_dir(path: Path, fps: float | None):
+def load_dir(path: Path, fps: float | None, env=None):
     files = sorted((p for p in path.iterdir() if p.suffix.lower() in IMAGE_EXTS and p.is_file()),
                    key=lambda p: _natural_key(p.name))
     if not files:
         raise SystemExit(f"目录里没有图片：{path}")
+
+    # 先只读头：统一到第一张的尺寸，但后续更大的原图在 convert 时也会临时占内存。
+    target_size = None
+    target_bytes = 0
+    estimate_sum = 0
+    for p in files:
+        with Image.open(p) as im:
+            w, h = im.size
+        if target_size is None:
+            target_size = (w, h)
+            target_bytes = w * h * 3
+        estimate_sum += max(target_bytes, w * h * 3)
+    check_nonvideo_budget(
+        estimate_sum * 2, path, env,
+        f"{len(files)} 张图统一到 {target_size[0]}×{target_size[1]} 像素（按单张原图峰值 × 3 × 2 份）",
+    )
+
     frames = []
-    size = None
     for p in files:
         with Image.open(p) as im:
             rgb = im.convert("RGB")
-            if size is None:
-                size = rgb.size
-            elif rgb.size != size:
-                rgb = rgb.resize(size, Image.BILINEAR)
+            if rgb.size != target_size:
+                rgb = rgb.resize(target_size, Image.BILINEAR)
             frames.append(np.asarray(rgb, dtype=np.uint8).copy())
     d = int(round(1000 / (fps if fps else 10)))
     return frames, [d] * len(frames), None
@@ -276,6 +296,11 @@ def _frame_count_of(stream: dict, fps: float) -> int:
     return 0
 
 
+def estimate_frame_stack_bytes(n: int, width: int, height: int) -> int:
+    """全帧栈的保守内存估算：帧数 × w × h × 3 字节 × 2 份。"""
+    return max(0, int(n)) * max(0, int(width)) * max(0, int(height)) * 3 * 2
+
+
 def estimate_decode_bytes(info: dict) -> int:
     """解码前估算峰值内存：帧数 × w × h × 3 × 2。
 
@@ -283,9 +308,8 @@ def estimate_decode_bytes(info: dict) -> int:
     （`-noautorotate` 之后 raw 就是这个尺寸；90/270 旋转不改变像素总数）。analyse() 的降采样
     发生在解码之后，省不了这段。
     """
-    w, h = int(info.get("width") or 0), int(info.get("height") or 0)
-    n = int(info.get("frames") or 0)
-    return max(0, n) * max(0, w) * max(0, h) * 3 * 2
+    return estimate_frame_stack_bytes(
+        int(info.get("frames") or 0), int(info.get("width") or 0), int(info.get("height") or 0))
 
 
 def decode_byte_limit(env=None) -> int:
@@ -309,8 +333,23 @@ def _human_bytes(n: float) -> str:
     return "%.0f KB" % (n / 1024)
 
 
+def check_nonvideo_budget(estimated: int, path, env=None, detail: str = "") -> int:
+    """GIF / 单图 / 帧目录共用同一个解码上限；超限在分配完整帧栈之前报错。"""
+    limit = decode_byte_limit(env)
+    if limit and estimated > limit:
+        raise SystemExit(
+            "这段素材太大：全量解码预计要 %s 内存（%s），超过上限 %s（%s）。\n"
+            "当前版本会先把所有帧解进内存，请先缩小图片、缩短帧序列或降低分辨率再来。\n"
+            "注意 --max-frames / --fps 只减少分析的帧数，不减少解码内存。\n"
+            "文件：%s"
+            % (_human_bytes(estimated), detail or "按帧数 × 宽 × 高 × 3 × 2 估算",
+               _human_bytes(limit), MAX_BYTES_ENV, path)
+        )
+    return estimated
+
+
 def check_decode_budget(info: dict, path: Path, env=None) -> int:
-    """解码前拦一次，返回估算字节数（写进 meta）。超限只给中文说明，不抛 traceback。"""
+    """视频解码前拦一次，返回估算字节数（写进 meta）。超限只给中文说明，不抛 traceback。"""
     est = estimate_decode_bytes(info)
     limit = decode_byte_limit(env)
     if limit and est > limit:
@@ -337,11 +376,11 @@ def _rotate_stack(arr: np.ndarray, rotation: int) -> np.ndarray:
     return np.rot90(arr, k=k, axes=(1, 2))
 
 
-def _pil_frames(path: Path):
+def _pil_frames(path: Path, env=None):
     """PIL 打开失败给中文 SystemExit（坏 GIF / 截断图片不给 traceback 当主输出）。"""
     try:
         with Image.open(path) as im:
-            return _frames_from_pil(im)
+            return _frames_from_pil(im, path=path, env=env)
     except (UnidentifiedImageError, OSError) as e:
         raise SystemExit("读不了这个图片 / GIF（可能已损坏或被截断）：%s\n%s" % (path, e))
 
@@ -377,16 +416,16 @@ def load_video(path: Path, info: dict | None = None):
     return [f.copy() for f in arr], [d] * n, None
 
 
-def load_frames(path: Path, fps: float | None, info: dict | None = None):
+def load_frames(path: Path, fps: float | None, info: dict | None = None, env=None):
     if path.is_dir():
-        return load_dir(path, fps)
+        return load_dir(path, fps, env=env)
     ext = path.suffix.lower()
     if ext == ".gif":
-        return load_gif(path)
+        return load_gif(path, env=env)
     if ext in VIDEO_EXTS:
         return load_video(path, info=info)
     if ext in IMAGE_EXTS:
-        frames, durs, loop = _pil_frames(path)
+        frames, durs, loop = _pil_frames(path, env=env)
         return frames, durs, loop
     raise SystemExit(f"不认识的输入：{path}")
 
