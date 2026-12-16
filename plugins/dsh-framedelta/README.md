@@ -20,6 +20,7 @@
   → `DSH_PYTHON` → `~/.dsh/dsh-runtimes/*/dependencies/python/python.exe`
   → PATH 上的 `python` / `py`。探测标准是真能 `import numpy, PIL`。
 - 读 mp4 需要 PATH 上有 **ffmpeg / ffprobe**（GIF 与帧目录不需要）。
+- 所有输入共用解码内存上限 `DSH_FRAMEDELTA_MAX_BYTES`（默认 2.5 GiB）；超限会在分配完整帧数组前报错，`maxFrames` / `fps` 不降低解码内存。
 
 ## 参数
 

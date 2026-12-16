@@ -80,6 +80,7 @@ jobs:
           python tools/test_resample.py
           python tools/test_jump_bg.py
           python tools/test_grid_ncc.py
+          python tools/test_decode_budget.py
 
       # 插件侧缓存契约 + 跨进程锁契约：显式 out 换参数要重跑、默认缓存键要带脚本版本；
       # L + recovery mutex 在真实子进程交错下保持互斥，worker 状态机 fail-closed。
