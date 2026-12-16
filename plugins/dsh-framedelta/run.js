@@ -10,12 +10,13 @@
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync,
-  statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { hostname, tmpdir } from 'node:os';
+import { existsSync, readFileSync, readdirSync, renameSync,
+  statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { canonicalOutDir, withOutLock } from './lock.js';
 import { findPython } from './python.js';
 
 /** 包里的脚本副本。`tools/sync_plugin.py` 保证它和仓库根目录那份逐字节一致。 */
@@ -32,25 +33,6 @@ const ANNOTATED = 'annotated.png';
  */
 const RUN_STAMP = '.framedelta-run.json';
 const RUN_STAMP_SCHEMA = 2;
-/**
- * 显式 `out` 的跨进程锁。宿主层的 `isConcurrencySafe()=false` 只约束调度器，
- * 管不到第二个 DSH 实例、CLI、手跑脚本；同一个 out 的「查→跑→读→落戳」必须串行。
- * 锁目录用 mkdir 原子创建；EEXIST 表示别的进程正在「跑 Python → 读 digest → 落戳」。
- * 持锁期间每 30s 摸一次锁目录的 mtime（心跳）；超过 LOCK_STALE_MS 没动静就按
- * 崩溃清理。正常等待超过 LOCK_TIMEOUT_MS 则报错，而不是无限挂住（一次 Python
- * 最长 870s，16 分钟的等待上限够一个正常的持锁者收尾）。
- * 以前持锁进程被杀后要等 LOCK_STALE_MS（5 分钟）才被接管；现在持锁者把 PID 写进
- * 锁目录，同机的等待方一眼能判「没人了」，立刻接管。
- */
-const RUN_LOCK = '.framedelta-lock';
-/** 锁目录里的持有者快照：同机时用 PID 判断「持锁进程还在不在」。 */
-const LOCK_OWNER = 'owner.json';
-const LOCK_POLL_MS = 100;
-const LOCK_TIMEOUT_MS = 16 * 60 * 1000;
-const LOCK_STALE_MS = 5 * 60 * 1000;
-const LOCK_HEARTBEAT_MS = 30 * 1000;
-const HOST = hostname();
-
 /** execFile 的上限：工具本身给宿主 900s，这里留 30s 收尾。 */
 const PY_TIMEOUT_MS = 870_000;
 
@@ -173,98 +155,6 @@ function samePath(a, b) {
 }
 
 /**
- * 持锁进程是否还活着。`process.kill(pid, 0)` 只探活、不发信号：进程不在抛 ESRCH，
- * 没有权限（进程还活着）抛 EPERM。Windows 上走 OpenProcess，语义相同。
- */
-function pidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error?.code === 'EPERM';
-  }
-}
-
-/**
- * 同一个 `out` 的跨进程串行锁。
- *
- * 锁目录用 mkdir 原子创建；EEXIST 表示别的进程正在「跑 Python → 读 digest → 落戳」。
- * 持锁者把 `{pid, host}` 写进锁目录的 owner.json：同机的等待方先看 PID，持锁进程
- * 已经死了就立刻接管，不必等 LOCK_STALE_MS（2026-12-10：被杀后旧锁让下一次调用空等 5 分钟）。
- * PID 活着、跨机、或读不到 owner 时退回 mtime：持锁期间每 LOCK_HEARTBEAT_MS 摸一次
- * 锁目录的 mtime，超过 LOCK_STALE_MS 没动静才按崩溃清理。正常等待超过 LOCK_TIMEOUT_MS
- * 则报错，而不是无限挂住（一次 Python 最长 870s，16 分钟的等待上限够一个正常的持锁者收尾）。
- *
- * 心跳与释放都先核对 owner.json 的 PID：锁被清理方接管后，原来的持锁者不能再摸
- * 别人的锁、也不能在收尾时删掉别人的锁。
- */
-async function withOutLock(outDir, fn) {
-  mkdirSync(outDir, { recursive: true });
-  const lockDir = join(outDir, RUN_LOCK);
-  const ownerFile = join(lockDir, LOCK_OWNER);
-  const deadline = Date.now() + LOCK_TIMEOUT_MS;
-  for (;;) {
-    try {
-      mkdirSync(lockDir);
-      // 先写持有者再干活：被杀后下一个调用能靠 PID 立刻判定「没人持锁」。
-      try {
-        writeFileSync(ownerFile, JSON.stringify({
-          pid: process.pid, host: HOST, startedAt: Date.now(),
-        }), 'utf8');
-      } catch { /* owner 写不了就退回 mtime 判陈旧 */ }
-      break;
-    } catch (error) {
-      if (error?.code !== 'EEXIST') throw error;
-      let stale = false;
-      let owner = null;
-      try {
-        owner = JSON.parse(readFileSync(ownerFile, 'utf8'));
-      } catch { /* 持有者还没来得及写 owner：按 mtime 判 */ }
-      try {
-        if (owner && owner.host === HOST) stale = !pidAlive(owner.pid);
-        if (!stale) stale = Date.now() - statSync(lockDir).mtimeMs > LOCK_STALE_MS;
-      } catch {
-        continue; // 刚被释放：直接重试
-      }
-      if (stale) {
-        try { rmSync(lockDir, { recursive: true, force: true }); } catch { /* 别人先清掉了 */ }
-        continue;
-      }
-      if (Date.now() > deadline) {
-        throw new Error(`timed out waiting for another framedelta run on ${outDir}`);
-      }
-      await new Promise((ok) => setTimeout(ok, LOCK_POLL_MS));
-    }
-  }
-  // 持锁期间投心跳：长时间跑 Python 时，等待方不能把「还活着」误判成陈旧锁。
-  const ownLock = () => {
-    try {
-      const owner = JSON.parse(readFileSync(ownerFile, 'utf8'));
-      return owner?.pid === process.pid && owner?.host === HOST;
-    } catch {
-      return false; // owner 没了 = 锁已被清理方接管
-    }
-  };
-  const heartbeat = setInterval(() => {
-    if (!ownLock()) return;
-    try {
-      const now = new Date();
-      utimesSync(lockDir, now, now);
-    } catch { /* 锁已不在：清理方会接管 */ }
-  }, LOCK_HEARTBEAT_MS);
-  heartbeat.unref?.();
-  try {
-    return await fn();
-  } finally {
-    clearInterval(heartbeat);
-    if (ownLock()) {
-      try { rmSync(lockDir, { recursive: true, force: true }); } catch { /* 已清理 */ }
-    }
-  }
-}
-
-/**
  * 显式 `out` 的复用判据：参数、脚本版本、输入身份、digest 内容必须全部对得上。
  * 没有戳（旧产物）时返回 false，强制重跑一次并补戳；写不了戳也按 false 处理。
  *
@@ -314,10 +204,11 @@ export function writeRunStamp(outDir, { key, fps, maxFrames, script = SCRIPT_PAT
  * 同一次调用（同一文件、同一 mtime、同一组参数、同一版脚本）落到同一个目录，
  * 第二次直接复用产物。缓存键里带 mtime / size / 脚本指纹：素材或代码一改就换目录。
  */
-export function outDirFor({ input, key, fps, maxFrames, script = SCRIPT_PATH, env = process.env }) {
+export function outDirFor({ input, key, fps, maxFrames, script = SCRIPT_PATH, env = process.env,
+  inputFp = null }) {
   const hash = createHash('sha1')
     .update(JSON.stringify({
-      p: inputFingerprint(input),
+      p: inputFp ?? inputFingerprint(input),
       key: key ?? null,
       fps: fps ?? null,
       maxFrames: maxFrames ?? null,
@@ -337,8 +228,21 @@ function tail(text, lines = 12) {
   return rows.slice(-lines).join('\n');
 }
 
-/** @returns {Promise<{ms: number, python: string}>} */
-export async function runPython({ script = SCRIPT_PATH, input, outDir, key, fps, maxFrames, config, env = process.env }) {
+/**
+ * 在已取得的主锁里运行 Python，并维护 worker 状态机。
+ *
+ * 没有 lock handle 就不能启动 Python：否则 worker 不会被登记，回收方也无法判断
+ * 写入者是否还活着。Python 的退出以 execFile 回调（进程终止）为准；worker ID 发布
+ * 失败时先 kill 并等确认退出，确认不了就保留主锁、失败关闭。
+ *
+ * @returns {Promise<{ms: number, python: string}>}
+ */
+export async function runPython({ script = SCRIPT_PATH, input, outDir, key, fps, maxFrames,
+  config, env = process.env, lock }) {
+  if (!lock || typeof lock.workerStarting !== 'function'
+    || typeof lock.workerRunning !== 'function' || typeof lock.workerIdle !== 'function') {
+    throw new Error('runPython requires an active framedelta lock handle');
+  }
   const found = await findPython({ config, env });
   if (!found.cmd) {
     throw new Error(
@@ -353,19 +257,59 @@ export async function runPython({ script = SCRIPT_PATH, input, outDir, key, fps,
   if (fps != null) args.push('--fps', String(fps));
   if (maxFrames != null) args.push('--max-frames', String(maxFrames));
 
+  await lock.workerStarting();
   const started = Date.now();
-  await new Promise((ok, fail) => {
-    execFile(found.cmd, args, { timeout: PY_TIMEOUT_MS, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
-      (error, _stdout, stderr) => {
-        if (!error) return ok();
-        if (error.killed) {
-          return fail(new Error(`framedelta.py killed after ${Math.round(PY_TIMEOUT_MS / 1000)}s`));
-        }
-        const code = typeof error.code === 'number' ? error.code : '?';
-        const hint = /ffmpeg/i.test(stderr) ? ' (is ffmpeg on PATH? mp4 input needs it)' : '';
-        return fail(new Error(`framedelta.py failed (exit ${code})${hint}: ${tail(stderr) || String(error.message)}`));
-      });
-  });
+  let child;
+  let settle;
+  const done = new Promise((resolve) => { settle = resolve; });
+  try {
+    child = execFile(found.cmd, args, {
+      timeout: PY_TIMEOUT_MS, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
+    }, (error, _stdout, stderr) => {
+      settle({ error, stderr: stderr ?? '' });
+    });
+  } catch (error) {
+    // 还没拿到 ChildProcess，没有活 worker；回 idle 后抛错，主锁仍可正常释放。
+    try { await lock.workerIdle(); } catch { /* metadata best effort */ }
+    throw error;
+  }
+  if (!child || !Number.isSafeInteger(child.pid) || child.pid <= 0) {
+    lock.blockRelease?.('worker was started but its PID is unavailable');
+    throw new Error('framedelta worker could not be tracked (no PID)');
+  }
+
+  try {
+    await lock.workerRunning(child.pid);
+    await lock.hooks?.afterWorkerSpawn?.(child.pid);
+    await lock.hooks?.afterWorkerRegistration?.(child.pid);
+  } catch (error) {
+    // 已启动的 Python 可能仍在写：只能 kill 后等它真正退出；确认不了就保留主锁。
+    try { child.kill(); } catch { /* already gone */ }
+    const exited = await Promise.race([
+      done.then(() => true),
+      new Promise((resolve) => setTimeout(resolve, 5000, false)),
+    ]);
+    if (exited) {
+      try { await lock.workerIdle(); } catch { /* worker 已退出，记录清理失败不阻塞释放 */ }
+    } else {
+      lock.blockRelease?.('worker registration failed and child exit could not be confirmed');
+    }
+    throw error;
+  }
+
+  const outcome = await done;
+  // execFile 回调发生时子进程已经退出。即便 idle 记录写失败，也不应把它误当活 worker。
+  try { await lock.workerIdle(); } catch { /* metadata residue: running + dead pid is still recoverable */ }
+
+  const { error, stderr } = outcome;
+  if (error) {
+    if (error.killed) {
+      throw new Error(`framedelta.py killed after ${Math.round(PY_TIMEOUT_MS / 1000)}s`);
+    }
+    const code = typeof error.code === 'number' ? error.code : '?';
+    const hint = /ffmpeg/i.test(stderr) ? ' (is ffmpeg on PATH? mp4 input needs it)' : '';
+    throw new Error(`framedelta.py failed (exit ${code})${hint}: ${tail(stderr) || String(error.message)}`);
+  }
 
   return { ms: Date.now() - started, python: found.cmd };
 }
@@ -490,101 +434,109 @@ function readMainImage(outDir) {
  *   `sheet` 是主图（annotated.png 优先，退回 sheet.png），不是「一定是总览拼图」的意思。
  */
 export async function runFramedelta({ args = {}, ctx, exec, config = {}, env = process.env,
-  script = SCRIPT_PATH, runner = runPython }) {
+  script = SCRIPT_PATH, runner = runPython, lockOptions = {} }) {
   const bases = [await sessionCwd(ctx, exec), process.cwd()];
   const input = resolveInput(args.input, bases);
 
   const key = normaliseCount(args.key, 'key', 1, 16);
   const fps = normalisePositive(args.fps, 'fps');
   const maxFrames = normaliseCount(args.maxFrames, 'maxFrames', 1, 100_000);
-
-  // 输入身份在跑之前快照一次：跑的过程中素材被改，下一次的指纹就对不上，不会误复用。
-  const inputFp = inputFingerprint(input);
   const explicitOut = Boolean(args.out);
-  const outDir = explicitOut
-    ? resolve(bases[0], String(args.out))
-    : outDirFor({ input, key, fps, maxFrames, script, env });
-  const digestPath = join(outDir, DIGEST);
+  const explicitOutPath = explicitOut ? resolve(bases[0], String(args.out)) : null;
 
-  /** 复用判据：新鲜度 + digest.source + 显式 out 的戳（输入 / 参数 / 脚本 / digest 哈希）。 */
-  const tryReuse = () => {
-    if (!existsSync(digestPath) || !digestIsFresh(digestPath, input)) return null;
-    try {
-      const raw = readFileSync(digestPath);
-      const digest = JSON.parse(raw.toString('utf8'));
-      const digestHash = digestFingerprint(raw);
-      // digest 自己也要说「是这次输入」：显式 out 换输入时，只比 mtime 会拿到别人的产物。
-      if (!samePath(digest?.source, input)) return null;
-      if (explicitOut && !runStampMatches(outDir, {
-        key, fps, maxFrames, script, inputFp, digestHash,
-      })) return null;
-      return { digest, digestHash };
-    } catch {
-      return null;
-    }
-  };
+  for (;;) {
+    // 先用一份指纹快照选出目标目录；取得锁后再复算，默认目录变了就释放锁重试。
+    const beforeFp = inputFingerprint(input);
+    const rawOutDir = explicitOut
+      ? explicitOutPath
+      : outDirFor({ input, key, fps, maxFrames, script, env, inputFp: beforeFp });
+    const outDir = canonicalOutDir(rawOutDir);
 
-  let reuse = tryReuse();
-  let digest = reuse?.digest ?? null;
-  let run = { ms: 0 };
-  if (!reuse) {
-    // 查 → 跑 → 读 → 落戳 整段持锁：宿主层的并发标记管不到第二个实例 / CLI / 两个进程。
-    await withOutLock(outDir, async () => {
-      // 等锁期间别人可能刚算完：拿到锁后先再判一次，能复用就别重复跑。
-      const again = tryReuse();
-      if (again) {
-        reuse = again;
-        digest = again.digest;
-        return;
+    const outcome = await withOutLock(outDir, async (lock) => {
+      // 锁内重算输入指纹：等锁期间素材变了，显式 out 也不会拿旧指纹去查/落戳。
+      const inputFp = inputFingerprint(input);
+      if (!explicitOut) {
+        const currentOutDir = canonicalOutDir(outDirFor({
+          input, key, fps, maxFrames, script, env, inputFp,
+        }));
+        if (currentOutDir !== outDir) return { retry: true };
       }
-      run = await runner({ script, input, outDir, key, fps, maxFrames, config, env });
 
-      let raw;
-      try {
-        raw = readFileSync(digestPath);
-      } catch (error) {
-        throw new Error(`framedelta.py finished but ${digestPath} is unreadable: ${error?.message ?? error}`);
-      }
-      try {
-        digest = JSON.parse(raw.toString('utf8'));
-      } catch (error) {
-        throw new Error(`framedelta.py finished but ${digestPath} is unreadable: ${error?.message ?? error}`);
-      }
-      // 锁只管遵守它的进程；手跑 CLI 仍可能覆盖同一个 out。digest 不是这次输入的就报错。
-      if (!samePath(digest?.source, input)) {
-        throw new Error(`another process wrote ${digestPath} (source ${digest?.source ?? '?'})`
-          + ' while this run was in progress');
-      }
-      // 先确认 digest 可读、且是这次输入的结果，再落戳：半成品的戳会让下一次误复用。
-      if (explicitOut) {
-        writeRunStamp(outDir, { key, fps, maxFrames, script, inputFp, digestHash: digestFingerprint(raw) });
-      }
-    });
-  }
-  const reusable = Boolean(reuse);
+      const digestPath = join(outDir, DIGEST);
+      /** 复用判据：新鲜度 + digest.source + 显式 out 的戳（输入 / 参数 / 脚本 / digest 哈希）。 */
+      const tryReuse = () => {
+        if (!existsSync(digestPath) || !digestIsFresh(digestPath, input)) return null;
+        try {
+          const raw = readFileSync(digestPath);
+          const digestValue = JSON.parse(raw.toString('utf8'));
+          const digestHash = digestFingerprint(raw);
+          // digest 自己也要说「是这次输入」：显式 out 换输入时，只比 mtime 会拿到别人的产物。
+          if (!samePath(digestValue?.source, input)) return null;
+          if (explicitOut && !runStampMatches(outDir, {
+            key, fps, maxFrames, script, inputFp, digestHash,
+          })) return null;
+          return { digest: digestValue, digestHash };
+        } catch {
+          return null;
+        }
+      };
 
-  // 主图只回一张：annotated 优先。两张都缺失时调用方仍拿到文本，index.js 会追加说明。
-  const sheet = readMainImage(outDir);
+      let reuse = tryReuse();
+      let digest = reuse?.digest ?? null;
+      let run = { ms: 0 };
+      if (!reuse) {
+        run = await runner({ script, input, outDir, key, fps, maxFrames, config, env, lock });
 
-  const text = formatDigest(digest, { outDir, reused: reusable, ms: run.ms, name: basename(input) });
-  return {
-    text,
-    sheet,
-    outDir,
-    digest,
-    reused: reusable,
-    meta: {
-      dir: outDir,
-      input,
+        let raw;
+        try {
+          raw = readFileSync(digestPath);
+        } catch (error) {
+          throw new Error(`framedelta.py finished but ${digestPath} is unreadable: ${error?.message ?? error}`);
+        }
+        try {
+          digest = JSON.parse(raw.toString('utf8'));
+        } catch (error) {
+          throw new Error(`framedelta.py finished but ${digestPath} is unreadable: ${error?.message ?? error}`);
+        }
+        // 锁只管遵守它的进程；手跑 CLI 仍可能覆盖同一个 out。digest 不是这次输入的就报错。
+        if (!samePath(digest?.source, input)) {
+          throw new Error(`another process wrote ${digestPath} (source ${digest?.source ?? '?'})`
+            + ' while this run was in progress');
+        }
+        // 先确认 digest 可读、且是这次输入的结果，再落戳：半成品的戳会让下一次误复用。
+        if (explicitOut) {
+          writeRunStamp(outDir, { key, fps, maxFrames, script, inputFp, digestHash: digestFingerprint(raw) });
+        }
+      }
+
+      // 主图只回一张：annotated 优先。在锁内读成 Buffer，之后释放锁再传给宿主也安全。
+      const sheet = readMainImage(outDir);
+      return { retry: false, digest, reused: Boolean(reuse), run, sheet };
+    }, lockOptions);
+
+    if (outcome.retry) continue;
+
+    const { digest, reused: reusable, run, sheet } = outcome;
+    const text = formatDigest(digest, { outDir, reused: reusable, ms: run.ms, name: basename(input) });
+    return {
+      text,
+      sheet,
+      outDir,
+      digest,
       reused: reusable,
-      ms: run.ms,
-      frames: digest.meta?.frames ?? null,
-      durationMs: digest.meta?.duration_ms ?? null,
-      counts: digest.counts ?? {},
-      cells: (digest.key_frames ?? []).length,
-      budget: digest.budget ?? {},
-    },
-  };
+      meta: {
+        dir: outDir,
+        input,
+        reused: reusable,
+        ms: run.ms,
+        frames: digest.meta?.frames ?? null,
+        durationMs: digest.meta?.duration_ms ?? null,
+        counts: digest.counts ?? {},
+        cells: (digest.key_frames ?? []).length,
+        budget: digest.budget ?? {},
+      },
+    };
+  }
 }
 
 /* ---- 参数兜底校验 --------------------------------------------------------- */

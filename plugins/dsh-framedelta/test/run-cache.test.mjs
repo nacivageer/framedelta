@@ -225,7 +225,10 @@ test('runFramedelta：持锁进程已死时立刻接管，不等 stale', async (
     // 拿一个确定已经退出的 PID：spawnSync 的子进程跑完即被回收。
     const dead = spawnSync(process.execPath, ['-e', '']).pid;
     writeFileSync(join(lock, 'owner.json'), JSON.stringify({
-      pid: dead, host: hostname(), startedAt: Date.now(),
+      v: 2, token: 'test-owner-token', pid: dead, host: hostname(), startedAt: Date.now(),
+    }), 'utf8');
+    writeFileSync(join(lock, 'worker.json'), JSON.stringify({
+      v: 1, token: 'test-owner-token', state: 'idle', pid: null, host: hostname(), updatedAt: Date.now(),
     }), 'utf8');
 
     const calls = [];
