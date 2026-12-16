@@ -992,7 +992,9 @@ def fade_events(pairs, frames, idx, times, total_ms, th=None, skip_spans=()):
             s = k
         if abs(lum(e) - lum(s)) < th["fade_blank_luma"]:
             continue
-        if not all(extreme(k) for k in range(e, min(nf, e + persist + 1))):
+        if e + persist >= nf:
+            continue          # 片尾不足 persist+1 帧：不能凭素材结束证明白/黑场「维持住了」
+        if not all(extreme(k) for k in range(e, e + persist + 1)):
             continue          # 闪白/闪黑：亮完马上回来，不算状态切换
         if any(s <= jf <= e for jf in jump_frames):
             continue          # 本来就是硬切，jumps 里有了

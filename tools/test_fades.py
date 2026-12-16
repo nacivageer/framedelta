@@ -113,6 +113,44 @@ def test_flash_not_blank():
     check_true("闪白被当成塌陷：%r" % ev, not ev, "%r" % ev)
 
 
+def test_tail_blank_needs_full_persist_window():
+    """片尾白场不能靠 min(nf,...) 截断后的短窗口冒充「维持了」；要有完整的 persist+1 帧。
+
+    DT=100ms，persist=ceil(120/100)=2 → 至少 3 帧极端亮度（跨 200ms）才算数。
+    非 jump 的 motion 转移被合成出来，只测持续时间这一道闸。
+    """
+    for label, white_tail in (("1", 1), ("2", 2)):
+        values = [60] * (60 - white_tail) + [255] * white_tail
+        kinds = ["motion" if values[i + 1] != values[i] else "still" for i in range(59)]
+        pairs, frames, idx, times, total = build(kinds, values)
+        ev = [e for e in fade_events(pairs, frames, idx, times, total) if e["mode"] == "blank"]
+        check_true("片尾 %s 帧白被当成 blank：%r" % (label, ev), not ev, "%r" % ev)
+
+    # 恰好 3 帧白：现有一帧变化 + 后续 2 帧都 extreme，过线。
+    values = [60] * 57 + [255] * 3
+    kinds = ["motion" if values[i + 1] != values[i] else "still" for i in range(59)]
+    pairs, frames, idx, times, total = build(kinds, values)
+    ev = [e for e in fade_events(pairs, frames, idx, times, total) if e["mode"] == "blank"]
+    check_true("片尾 3 帧白（完整 persist 窗口）没有报 blank：%r" % ev,
+               len(ev) == 1, "%r" % ev)
+
+    # 黑场对称：片尾两帧黑同样不算；三帧黑过线。
+    for label, black_tail, want in (("2", 2, False), ("3", 3, True)):
+        values = [180] * (60 - black_tail) + [0] * black_tail
+        kinds = ["motion" if values[i + 1] != values[i] else "still" for i in range(59)]
+        pairs, frames, idx, times, total = build(kinds, values)
+        ev = [e for e in fade_events(pairs, frames, idx, times, total) if e["mode"] == "blank"]
+        check_true("片尾 %s 帧黑的 blank 结果不符：%r" % (label, ev),
+                   (len(ev) == 1) == want, "%r" % ev)
+
+    # 中段短暂白（2 帧、非 jump）仍被完整后续窗口挡掉，不是靠 jump 分类才不报。
+    values = [60] * 30 + [255] * 2 + [60] * 28
+    kinds = ["motion" if values[i + 1] != values[i] else "still" for i in range(59)]
+    pairs, frames, idx, times, total = build(kinds, values)
+    ev = [e for e in fade_events(pairs, frames, idx, times, total) if e["mode"] == "blank"]
+    check_true("中段 2 帧白（非 jump）被当成 blank：%r" % ev, not ev, "%r" % ev)
+
+
 def test_short_input_off():
     """≤5s 的输入一律不启用（短素材的 9/9 基线靠这条不变）。"""
     pairs, frames, idx, times, _ = case_gradient()
@@ -214,6 +252,7 @@ def test_pure_color_cut_reported_as_jump():
 def main():
     for fn in (test_gradual_found, test_quiet_too_short, test_jump_inside_suppressed,
                test_too_long_segment, test_blank_tail, test_flash_not_blank,
+               test_tail_blank_needs_full_persist_window,
                test_short_input_off, test_skip_spans, test_merge_fields_consistent,
                test_merge_blank_before_gradual, test_pure_color_fade_not_jump_chain,
                test_pure_color_cut_reported_as_jump):
@@ -223,8 +262,8 @@ def main():
         for f in FAILED:
             print("  - " + f)
         return 1
-    print("PASS 12 组检查（渐变检出 / 短静段不报 / jump 抑制 / 超长段不报 / 白场塌陷"
-          " / 闪白不算 / ≤5s 关闭 / 与 drift 去重 / 合并字段自洽 / blank 在前合并"
+    print("PASS 13 组检查（渐变检出 / 短静段不报 / jump 抑制 / 超长段不报 / 白场塌陷"
+          " / 闪白不算 / 片尾短白黑不冒充持续 / ≤5s 关闭 / 与 drift 去重 / 合并字段自洽 / blank 在前合并"
           " / 纯色快速淡出不拆 jump / 纯色硬切仍报 jump）")
     return 0
 
