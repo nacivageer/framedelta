@@ -61,7 +61,8 @@ python gif_digest.py D:\clip.mp4 --max-frames 90 --out runs\mp4   # 长素材只
 
 ## 作为 Harness 插件用（`framedelta` 工具）
 
-`plugins/dsh-framedelta/` 是一个 Host-only bundle（`dsh-framedelta`），用 Plugin Manager 的 `install_bundle` 指向该目录安装：
+`plugins/dsh-framedelta/` 是一个 Host-only bundle（`dsh-framedelta`），用 Plugin Manager 的 `install_bundle` 指向该目录安装。
+宿主声明：`engines.dsh = >=0.2.2-rc.1 <0.4.0-0`、`engines.node = >=20`（2026-12-24 在 DSH 0.3.0-rc.5 上复核通过）。
 
 ```
 framedelta({ input: "D:\\clip.mp4" })          # 一次调用 = 一张拼图 + 文本时间线 + 产物目录

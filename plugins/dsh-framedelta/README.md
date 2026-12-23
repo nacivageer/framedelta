@@ -14,6 +14,8 @@
 在 Harness 里用 Plugin Manager 装这个包（`install_bundle`，target 指向本目录）。
 本地目录安装是 `link:`，所以改完 `index.js` 重载插件即生效，不用重装。
 
+宿主声明：`engines.dsh = >=0.2.2-rc.1 <0.4.0-0`、`engines.node = >=20`。2026-12-24 在 DSH 0.3.0-rc.5 上复核通过（此前的 0.2.2-rc.2、0.3.0-rc.3 / rc.4 也实调通过，没有证据表明早期版本不兼容）。
+
 ## 运行前提
 
 - Python 3.10+，带 **numpy + Pillow**。顺序：`config.python` → `DSH_FRAMEDELTA_PYTHON`
