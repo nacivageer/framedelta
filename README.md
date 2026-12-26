@@ -5,7 +5,7 @@
 它回答「画面在哪一刻变了、变了几次、变了多大面积、位移多少」，
 **不**回答「这里切了镜头」——`jump` 是量出来的尖峰，不是剪辑点。
 
-状态：`0.1.0-alpha.7`（2026-12-17）——核心测量可用；溶解识别与长视频支持还没做；密集切换与溶解素材上「次数」不可靠（见「已知限制」）。
+状态：`0.1.0-alpha.8`（预发布）——核心测量可用；溶解识别与长视频支持还没做；密集切换与溶解素材上「次数」不可靠（见「已知限制」）。
 
 ## English
 
@@ -62,7 +62,7 @@ python gif_digest.py D:\clip.mp4 --max-frames 90 --out runs\mp4   # 长素材只
 ## 作为 Harness 插件用（`framedelta` 工具）
 
 `plugins/dsh-framedelta/` 是一个 Host-only bundle（`dsh-framedelta`），用 Plugin Manager 的 `install_bundle` 指向该目录安装。
-宿主声明：`engines.dsh = >=0.2.2-rc.1 <0.4.0-0`、`engines.node = >=20`（2026-12-24 在 DSH 0.3.0-rc.5 上复核通过）。
+宿主声明：`engines.dsh = >=0.2.2-rc.1 <0.4.0-0 || 0.4.0-alpha.2`、`engines.node = >=20`。DSH 0.4 系列仅支持 `0.4.0-alpha.2`，实测范围见[插件更新记录](plugins/dsh-framedelta/README.md#更新记录)。
 
 ```
 framedelta({ input: "D:\\clip.mp4" })          # 一次调用 = 一张拼图 + 文本时间线 + 产物目录
@@ -82,6 +82,14 @@ framedelta({ input: "...", maxFrames: 90 })    # 长素材先稀释
 - **次数在密集切换 / 溶解素材上修不动**（2026-11-10 实测）：给产物加披露字段（`key_frames[].gap_prev_s`、`digest.note`）与一次选帧实验（转场中间帧不占格）后，4 段目标素材各读两遍，次数只对 **0–1 / 8**；选帧实验已回退。读者会优先信数值（「jumps=0 → 同一镜头」），而判据不报的变化只能靠图——这是这套设计的已知上限。
 - **长片段慢**：452 帧约 30 秒，时间线性增长。
 
+## 技术资料
+
+- [设计、评测与失败实验](docs/design.md)
+- [GIF 选帧回归](docs/gif-regression.md)
+- [渐变判据与适用边界](docs/fades.md)
+
+这些记录按实验当时的版本描述。当前安装与参数以插件说明为准。
+
 ## 开发
 
 ```
@@ -90,8 +98,11 @@ python tools/test_jump_bg.py && python tools/test_grid_ncc.py
 node --test plugins/dsh-framedelta/test/run-cache.test.mjs
 python tools/regress.py --quick      # 将测试 GIF 放在 runs/local/gifs/ 下
 python tools/calib.py                # 需在 runs/local/ 放置 bili2.mp4、tutorial.mp4 和 draw.mp4
-node tools/check-public-docs.mjs     # 公开文档守卫（CI 也跑；发版前必跑）
+node tools/check-public-docs.mjs     # 公开检查（CI 和发版前）
+node --test tools/public-docs.test.mjs
 ```
+
+公开检查需要完整 Git 仓库。发版前先同步所有分支及标签。检查覆盖工作区、暂存区、本地可达历史中的文本与路径，以及提交信息和标签。浅克隆或读取失败退出 2，发现问题退出 1。日志只给出位置和类别；可用 `git log --all --find-object=<对象完整哈希>` 定位旧文件。二进制附件、远端未拉取的引用和线上发布说明仍需单独复核。
 
 - 代表帧预算：默认按时长自适应（≤8 s 4 张；超过 8 s 每 4 秒 +1，上限 8），实出张数与推法写在 `digest.budget`；`--key N` 可写死。
 - 评测真值在 `eval/`，产物目录（`runs/`）不入库。
