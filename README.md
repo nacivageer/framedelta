@@ -5,7 +5,7 @@
 它回答「画面在哪一刻变了、变了几次、变了多大面积、位移多少」，
 **不**回答「这里切了镜头」——`jump` 是量出来的尖峰，不是剪辑点。
 
-状态：`0.1.0-alpha.8`（预发布）——核心测量可用；溶解识别与长视频支持还没做；密集切换与溶解素材上「次数」不可靠（见「已知限制」）。
+状态：`0.1.0-alpha.9`（预发布）——核心测量可用；溶解识别与长视频支持还没做；密集切换与溶解素材上「次数」不可靠（见「已知限制」）。
 
 ## English
 
@@ -62,7 +62,7 @@ python gif_digest.py D:\clip.mp4 --max-frames 90 --out runs\mp4   # 长素材只
 ## 作为 Harness 插件用（`framedelta` 工具）
 
 `plugins/dsh-framedelta/` 是一个 Host-only bundle（`dsh-framedelta`），用 Plugin Manager 的 `install_bundle` 指向该目录安装。
-宿主声明：`engines.dsh = >=0.2.2-rc.1 <0.4.0-0 || 0.4.0-alpha.2`、`engines.node = >=20`。DSH 0.4 系列仅支持 `0.4.0-alpha.2`，实测范围见[插件更新记录](plugins/dsh-framedelta/README.md#更新记录)。
+宿主声明：`engines.dsh = >=0.2.2-rc.1 <0.4.0-0 || 0.4.0-alpha.2 || ^0.4.0-rc.1`、`engines.node = >=20`。`engines.dsh` 接受 `0.4.0-alpha.2` 及从 `0.4.0-rc.1` 起的 0.4.x；`0.4.0-rc.1` 已实测，实测范围见[插件更新记录](plugins/dsh-framedelta/README.md#更新记录)。
 
 ```
 framedelta({ input: "D:\\clip.mp4" })          # 一次调用 = 一张拼图 + 文本时间线 + 产物目录
